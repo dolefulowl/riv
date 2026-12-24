@@ -1,0 +1,662 @@
+//! Viewing state: camera, choice of quality, memory. Knows nothing about the window.
+
+use crate::gpu::{Gpu, Paint, Texture, Upload};
+use crate::layout::{Camera, GAP, Grid, Rect};
+use crate::loader::{Job, LEVELS, Loader, Photo};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// How much to send to the GPU per frame.
+/// Little while moving, to avoid stutter; more at rest.
+const UPLOAD_MOVING: usize = 4 << 20;
+const UPLOAD_STILL: usize = 16 << 20;
+/// How much video memory the pictures may take.
+const VRAM_BUDGET: u64 = 1536 << 20;
+/// How many neighboring photos to prepare ahead when viewing up close.
+const AHEAD: usize = 6;
+/// Camera animation speed, 1/s.
+const EASE: f64 = 18.0;
+
+struct Slot {
+    tex: [Option<Texture>; LEVELS.len()],
+    used: [u64; LEVELS.len()],
+    failed: bool,
+}
+
+pub struct Viewer {
+    pub photos: Arc<Vec<Photo>>,
+    pub gpu: Gpu,
+    loader: Loader,
+    cache: PathBuf,
+    threads: usize,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    slots: Vec<Slot>,
+    upload: Option<(usize, usize, Upload)>,
+    grid: Grid,
+    pub screen: (f64, f64),
+    pub cam: Camera,
+    pub target: Camera,
+    /// The view before the double click, to return to.
+    before_focus: Option<Camera>,
+    /// The open photo and the view it was opened in.
+    focused: Option<(usize, Camera)>,
+    /// How visible the ribbon is: rows continue each other while a photo is open.
+    ribbon: f64,
+    /// The number of columns was chosen by hand.
+    own_cols: bool,
+    cursor: (f64, f64),
+    /// What the current view needs, according to the last plan().
+    wanted: Vec<[bool; LEVELS.len()]>,
+    dirty: bool,
+    frame: u64,
+    pub vram: u64,
+    pub peak_vram: u64,
+}
+
+fn empty_slots(n: usize) -> Vec<Slot> {
+    let slot = || Slot { tex: Default::default(), used: Default::default(), failed: false };
+    std::iter::repeat_with(slot).take(n).collect()
+}
+
+impl Viewer {
+    pub fn new(
+        photos: Vec<Photo>,
+        gpu: Gpu,
+        cache: PathBuf,
+        threads: usize,
+        screen: (f64, f64),
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Viewer {
+        let photos = Arc::new(photos);
+        let loader = Loader::new(photos.clone(), cache.clone(), gpu.max_side, threads, wake.clone());
+        let slots = empty_slots(photos.len());
+        let zero = Camera { x: 0.0, y: 0.0, upp: 1.0 };
+        let mut v = Viewer {
+            grid: Grid::new(&[], 1),
+            photos,
+            gpu,
+            loader,
+            cache,
+            threads,
+            wake,
+            slots,
+            upload: None,
+            screen,
+            cam: zero,
+            target: zero,
+            before_focus: None,
+            focused: None,
+            ribbon: 0.0,
+            own_cols: false,
+            cursor: (screen.0 / 2.0, screen.1 / 2.0),
+            wanted: Vec::new(),
+            dirty: true,
+            frame: 0,
+            vram: 0,
+            peak_vram: 0,
+        };
+        v.reset_grid();
+        v
+    }
+
+    /// Shows other photos in the same window.
+    pub fn replace(&mut self, photos: Vec<Photo>, start: Option<usize>) {
+        self.photos = Arc::new(photos);
+        self.loader = Loader::new(
+            self.photos.clone(),
+            self.cache.clone(),
+            self.gpu.max_side,
+            self.threads,
+            self.wake.clone(),
+        );
+        self.slots = empty_slots(self.photos.len());
+        self.upload = None;
+        self.wanted.clear();
+        self.vram = 0;
+        self.reset_grid();
+        if let Some(i) = start {
+            self.show(i);
+        }
+    }
+
+    /// Opens a photo at once; a double click returns to the grid.
+    pub fn show(&mut self, i: usize) {
+        self.before_focus = Some(self.home(self.grid.rects[i].center().1));
+        self.focus(i);
+        self.cam = self.target;
+        self.ribbon = 1.0;
+        self.dirty = true;
+    }
+
+    fn sizes(&self) -> Vec<(u32, u32)> {
+        self.photos.iter().map(|p| p.size).collect()
+    }
+
+    /// Initial view: the grid at screen width, starting from the first row.
+    fn reset_grid(&mut self) {
+        let s = self.sizes();
+        self.grid = Grid::new(&s, Grid::best_cols(&s, self.screen, 240.0));
+        self.own_cols = false;
+        self.target = self.home(0.0);
+        self.cam = self.target;
+        self.before_focus = None;
+        self.focused = None;
+        self.ribbon = 0.0;
+        self.dirty = true;
+    }
+
+    /// The grid at screen width; y is the point to put in the center.
+    fn home(&self, y: f64) -> Camera {
+        let whole = Rect { x: 0.0, y: 0.0, w: self.grid.w, h: self.grid.h };
+        let mut c = Camera::fit(&whole, self.screen, 1.03);
+        c.upp = c.upp.min(self.grid.w * 1.03 / self.screen.0);
+        let half = self.screen.1 / 2.0 * c.upp;
+        let pad = self.grid.w * 0.015;
+        let (lo, hi) = (half - pad, self.grid.h - half + pad);
+        c.y = if lo >= hi { self.grid.h / 2.0 } else { y.clamp(lo, hi) };
+        c
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        let new = (w.max(1) as f64, h.max(1) as f64);
+        if new == self.screen {
+            return;
+        }
+        // Until the user touches anything, the grid adapts to the window.
+        let untouched = self.target == self.home(0.0);
+        let open = self.focused.filter(|_| self.is_focused());
+        self.screen = new;
+        if let Some((i, _)) = open {
+            // An open photo stays open and is refitted to the new size.
+            if !self.own_cols {
+                self.reset_grid();
+            }
+            self.show(i);
+        } else if untouched && self.own_cols {
+            self.target = self.home(0.0);
+            self.cam = self.target;
+        } else if untouched {
+            self.reset_grid();
+        }
+        self.dirty = true;
+    }
+
+    pub fn cursor(&mut self, x: f64, y: f64) {
+        self.cursor = (x, y);
+    }
+
+    pub fn wheel(&mut self, steps: f64) {
+        // Horizontal scrolling arrives as a zero vertical step.
+        if steps == 0.0 {
+            return;
+        }
+        let min = self.min_upp();
+        let max = (self.grid.w / self.screen.0).max(self.grid.h / self.screen.1) * 1.5;
+        let upp = (self.target.upp * 1.25f64.powf(-steps)).clamp(min, max.max(min));
+        self.target.zoom_at(self.cursor, self.screen, upp);
+        self.before_focus = None;
+        self.moved();
+        if steps < 0.0 {
+            // When zooming out, the grid returns to the center instead of staying at the side.
+            let axis = |c: f64, size: f64, screen: f64| {
+                let (half, pad) = (screen / 2.0 * upp, screen * 0.05 * upp);
+                let (lo, hi) = (half - pad, size - half + pad);
+                if lo >= hi { size / 2.0 } else { c.clamp(lo, hi) }
+            };
+            self.target.x = axis(self.target.x, self.grid.w, self.screen.0);
+            self.target.y = axis(self.target.y, self.grid.h, self.screen.1);
+        }
+    }
+
+    /// Zoom limit: 8 screen pixels per pixel of the largest photo.
+    fn min_upp(&self) -> f64 {
+        let f = |(r, p): (&Rect, &Photo)| r.w / p.size.0 as f64;
+        self.grid.rects.iter().zip(self.photos.iter()).map(f).fold(1.0, f64::min) / 8.0
+    }
+
+    pub fn drag(&mut self, dx: f64, dy: f64) {
+        self.target.x -= dx * self.target.upp;
+        self.target.y -= dy * self.target.upp;
+        self.moved();
+        // Dragging follows the hand directly, without smoothing.
+        self.cam.x = self.target.x;
+        self.cam.y = self.target.y;
+    }
+
+    pub fn double_click(&mut self) {
+        if let Some(mut c) = self.before_focus.take() {
+            // After arrow keys the photo may be outside the old view: move the view to it.
+            if let Some(i) = self.current() {
+                let r = c.to_screen(&self.grid.rects[i], self.screen);
+                let shift = |a: f64, size: f64, screen: f64| {
+                    if a < 0.0 { a } else { (a + size - screen).max(0.0).min(a) }
+                };
+                c.x += shift(r.x, r.w, self.screen.0) * c.upp;
+                c.y += shift(r.y, r.h, self.screen.1) * c.upp;
+            }
+            self.target = c;
+        } else {
+            let w = self.cam.to_world(self.cursor, self.screen);
+            if let Some(i) = self.grid.hit(w.0, w.1) {
+                self.before_focus = Some(self.target);
+                self.focus(i);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The photo nearest to the screen center.
+    fn nearest(&self) -> Option<usize> {
+        let dist = |i: usize| {
+            let c = self.grid.rects[i].center();
+            (c.0 - self.target.x).hypot(c.1 - self.target.y)
+        };
+        (0..self.grid.rects.len()).min_by(|&a, &b| dist(a).total_cmp(&dist(b)))
+    }
+
+    /// The open photo, or the one nearest to the center if the view has moved since.
+    fn current(&self) -> Option<usize> {
+        match self.focused {
+            Some((i, c)) if c == self.target => Some(i),
+            _ => self.nearest(),
+        }
+    }
+
+    fn is_focused(&self) -> bool {
+        self.focused.is_some_and(|(_, c)| c == self.target)
+    }
+
+    /// Offsets at which the grid is drawn: itself and its continuations on both sides.
+    fn copies(&self, cam: &Camera, ribbon: bool) -> Vec<(f64, f64)> {
+        let mut v = vec![(0.0, 0.0)];
+        if ribbon {
+            let (px, py) = self.grid.wrap;
+            let near = ((cam.x - self.grid.w / 2.0) / px).round() as i64;
+            let side = (self.screen.0 / 2.0 * cam.upp / px).ceil() as i64;
+            let all = near - side..=near + side;
+            v.extend(all.filter(|&k| k != 0).map(|k| (k as f64 * px, k as f64 * py)));
+        }
+        v
+    }
+
+    fn place(&self, i: usize, cam: &Camera, copy: (f64, f64)) -> Rect {
+        let r = self.grid.rects[i];
+        cam.to_screen(&Rect { x: r.x + copy.0, y: r.y + copy.1, ..r }, self.screen)
+    }
+
+    /// Fits a photo to the screen. At both ends of the ribbon the outer margin is at most one gap.
+    fn focus(&mut self, i: usize) {
+        let r = self.grid.rects[i];
+        let mut c = Camera::fit(&r, self.screen, 1.0);
+        let half = self.screen.0 / 2.0 * c.upp;
+        let (first, last) = (i == 0, i + 1 == self.photos.len());
+        // A single photo stays in the center.
+        if first && !last {
+            c.x = c.x.max(r.x - GAP + half);
+        } else if last && !first {
+            c.x = c.x.min(r.x + r.w + GAP - half);
+        }
+        self.target = c;
+        self.focused = Some((i, c));
+    }
+
+    /// Arrow keys when viewing up close: the neighboring photo fills the screen.
+    pub fn step(&mut self, dx: i32, dy: i32) {
+        let Some(i) = self.current() else { return };
+        let r = self.target.to_screen(&self.grid.rects[i], self.screen);
+        // In the normal grid the arrows open nothing.
+        if r.w < self.screen.0 * 0.5 && r.h < self.screen.1 * 0.5 {
+            return;
+        }
+        let next = i as i64 + dx as i64 + dy as i64 * self.grid.cols as i64;
+        if next < 0 || next >= self.photos.len() as i64 {
+            return;
+        }
+        if self.before_focus.is_none() {
+            self.before_focus = Some(self.home(self.target.y));
+        }
+        self.focus(next as usize);
+        // Moving to another row: the camera jumps to the same place in the adjacent copy.
+        // The picture does not change, and the new photo is one normal step away.
+        let rows = (next as usize / self.grid.cols) as f64 - (i / self.grid.cols) as f64;
+        if dx != 0 && rows != 0.0 {
+            self.cam.x -= rows * self.grid.wrap.0;
+            self.cam.y -= rows * self.grid.wrap.1;
+            self.ribbon = 1.0;
+        }
+        self.dirty = true;
+    }
+
+    pub fn cols(&self) -> usize {
+        self.grid.cols
+    }
+
+    /// Changes the number of columns, keeping the same photo in view.
+    pub fn columns(&mut self, delta: i32) {
+        let near = self.nearest();
+        let cols = (self.grid.cols as i32 + delta).max(1) as usize;
+        self.grid = Grid::new(&self.sizes(), cols);
+        self.own_cols = true;
+        self.target = self.home(near.map_or(0.0, |i| self.grid.rects[i].center().1));
+        self.cam = self.target;
+        self.before_focus = None;
+        self.focused = None;
+        self.ribbon = 0.0;
+        self.dirty = true;
+    }
+
+    fn moved(&mut self) {
+        self.target.x = self.target.x.clamp(0.0, self.grid.w);
+        self.target.y = self.target.y.clamp(0.0, self.grid.h);
+        self.dirty = true;
+    }
+
+    /// Prepares a frame. true means another frame is needed right after this one.
+    pub fn update(&mut self, dt: f64) -> bool {
+        self.frame += 1;
+        let k = 1.0 - (-EASE * dt).exp();
+        self.cam = self.cam.lerp(&self.target, k);
+        let ribbon = if self.is_focused() { 1.0 } else { 0.0 };
+        self.ribbon += (ribbon - self.ribbon) * k;
+        let fading = (self.ribbon - ribbon).abs() > 0.01;
+        if !fading {
+            self.ribbon = ribbon;
+        }
+        let moving = self.cam.distance_px(&self.target, self.screen) > 0.3;
+        if !moving {
+            self.cam = self.target;
+        }
+        if self.dirty {
+            self.dirty = false;
+            self.plan();
+        }
+        let uploading = self.pump(if moving { UPLOAD_MOVING } else { UPLOAD_STILL });
+        // A new texture changes the plan: what else to load and what to evict.
+        if self.dirty {
+            self.dirty = false;
+            self.plan();
+        }
+        moving || uploading || fading
+    }
+
+    /// Takes finished pictures and sends them to the GPU bit by bit.
+    fn pump(&mut self, mut budget: usize) -> bool {
+        loop {
+            if let Some((p, l, _)) = self.upload
+                && self.stale(p, l)
+            {
+                let (_, _, u) = self.upload.take().unwrap();
+                drop(u.finish());
+                self.loader.done(p, l);
+                self.dirty = true;
+            }
+            if let Some((_, _, u)) = &mut self.upload {
+                if !self.gpu.step(u, &mut budget) {
+                    return true;
+                }
+                let (p, l, u) = self.upload.take().unwrap();
+                self.loader.done(p, l);
+                let u = u.finish();
+                self.vram += u.bytes;
+                self.peak_vram = self.peak_vram.max(self.vram);
+                if let Some(old) = self.slots[p].tex[l].replace(u) {
+                    self.vram -= old.bytes;
+                }
+                self.slots[p].used[l] = self.frame;
+                self.dirty = true;
+            }
+            let Ok(r) = self.loader.rx.try_recv() else { return false };
+            if self.stale(r.photo, r.level) {
+                std::thread::spawn(move || drop(r.mips));
+                self.loader.done(r.photo, r.level);
+                self.dirty = true;
+                continue;
+            }
+            match r.mips {
+                Ok(m) => self.upload = Some((r.photo, r.level, self.gpu.upload(m))),
+                Err(e) => {
+                    eprintln!("{}: {e}", self.photos[r.photo].path.display());
+                    self.slots[r.photo].failed = true;
+                    self.loader.done(r.photo, r.level);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// A large picture that is no longer needed would only delay the needed ones.
+    fn stale(&self, photo: usize, level: usize) -> bool {
+        LEVELS[level] > 1024 && !self.wanted[photo][level]
+    }
+
+    fn need(&self, i: usize, cam: &Camera) -> usize {
+        let r = &self.grid.rects[i];
+        // A small tolerance: the eye does not notice 5%, but it saves memory.
+        self.photos[i].level_for(r.w.max(r.h) / cam.upp / 1.05)
+    }
+
+    /// Decides what to load (for the view the camera is flying to) and what to evict.
+    fn plan(&mut self) {
+        let cam = self.target;
+        let (w, h) = self.screen;
+        let view = Rect { x: 0.0, y: 0.0, w, h };
+        let near = view.grow(w * 0.5, h);
+        let mut visible = Vec::new();
+        let mut around = Vec::new();
+        let copies = self.copies(&cam, self.is_focused());
+        let center = |s: &Rect| (s.center().0 - w / 2.0).hypot(s.center().1 - h / 2.0);
+        for i in 0..self.photos.len() {
+            // Of all copies of a photo, the one nearest to the screen center matters.
+            let s = copies
+                .iter()
+                .map(|&c| self.place(i, &cam, c))
+                .min_by(|a, b| {
+                    let key = |s: &Rect| (!s.intersects(&view), center(s));
+                    let (a, b) = (key(a), key(b));
+                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+                })
+                .unwrap();
+            // The closer to the cursor, the earlier in the queue.
+            let dx = (s.x - self.cursor.0).max(self.cursor.0 - s.x - s.w).max(0.0);
+            let dy = (s.y - self.cursor.1).max(self.cursor.1 - s.y - s.h).max(0.0);
+            if s.intersects(&view) {
+                visible.push((dx.hypot(dy), i));
+            } else if s.intersects(&near) {
+                around.push((dx.hypot(dy), i, center(&s)));
+            }
+        }
+        visible.sort_by(|a, b| a.0.total_cmp(&b.0));
+        around.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut keep = vec![[false; LEVELS.len()]; self.photos.len()];
+        let mut jobs = Vec::new();
+        for &(_, i) in &visible {
+            keep[i][0] = true;
+            if self.slots[i].tex.iter().all(Option::is_none) {
+                jobs.push((i, 0));
+            }
+        }
+        for &(_, i) in &visible {
+            let l = self.need(i, &cam);
+            keep[i][l] = true;
+            jobs.push((i, l));
+        }
+        for &(_, i, _) in &around {
+            keep[i][0] = true;
+            jobs.push((i, 0));
+        }
+        // Viewing up close: neighbors beyond the screen edge are loaded in the same quality,
+        // but so that some video memory stays free on top of the visible ones.
+        let mut ahead = Vec::new();
+        if visible.iter().any(|&(_, i)| LEVELS[self.need(i, &cam)] > 1024) {
+            let mut sum: u64 = visible.iter().map(|&(_, i)| self.photos[i].bytes(self.need(i, &cam))).sum();
+            let mut next: Vec<(f64, usize)> = around.iter().map(|&(_, i, c)| (c, i)).collect();
+            next.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for &(_, i) in next.iter().take(AHEAD) {
+                let l = self.need(i, &cam);
+                sum += self.photos[i].bytes(l);
+                if sum > VRAM_BUDGET / 4 * 3 {
+                    break;
+                }
+                keep[i][l] = true;
+                ahead.push((i, l));
+            }
+        }
+        self.evict(&keep);
+        self.wanted = keep;
+        // The remaining thumbnails are loaded in advance while there is room for them.
+        if self.vram < VRAM_BUDGET / 2 {
+            jobs.extend((0..self.photos.len()).map(|i| (i, 0)));
+        }
+        let mut seen = std::collections::HashSet::new();
+        jobs.retain(|&(i, l)| {
+            !self.slots[i].failed
+                && self.slots[i].tex[l].is_none()
+                && seen.insert((i, l))
+        });
+        let job = |ahead| move |(photo, level)| Job { photo, level, ahead };
+        let ahead = ahead.into_iter().filter(|&(i, l)| {
+            !self.slots[i].failed && self.slots[i].tex[l].is_none() && !seen.contains(&(i, l))
+        });
+        let jobs = jobs.into_iter().map(job(false)).chain(ahead.map(job(true))).collect();
+        self.loader.request(jobs);
+    }
+
+    fn evict(&mut self, keep: &[[bool; LEVELS.len()]]) {
+        if self.vram <= VRAM_BUDGET {
+            return;
+        }
+        let mut old = Vec::new();
+        for (i, s) in self.slots.iter().enumerate() {
+            for l in 0..LEVELS.len() {
+                if s.tex[l].is_some() && !keep[i][l] {
+                    // Large levels first, thumbnails last.
+                    old.push((l == 0, s.used[l], i, l));
+                }
+            }
+        }
+        old.sort_unstable();
+        for (_, _, i, l) in old {
+            if self.vram <= VRAM_BUDGET {
+                break;
+            }
+            self.vram -= self.slots[i].tex[l].take().unwrap().bytes;
+        }
+    }
+
+    pub fn render(&mut self, view: &wgpu::TextureView) {
+        let screen = self.screen;
+        let area = Rect { x: 0.0, y: 0.0, w: screen.0, h: screen.1 };
+        let mut items = Vec::new();
+        // When opening from the grid, the ribbon appears only near the end of the zoom.
+        let close = self.focused.map_or(0.0, |(_, c)| ((2.0 - self.cam.upp / c.upp) / 0.6).clamp(0.0, 1.0));
+        let ghost = (self.ribbon * close) as f32;
+        let copies = self.copies(&self.cam, ghost > 0.01);
+        let all = (0..self.photos.len()).flat_map(|i| copies.iter().map(move |&c| (i, c)));
+        for (i, copy) in all {
+            let r = self.place(i, &self.cam, copy);
+            if !r.intersects(&area) {
+                continue;
+            }
+            let alpha = if copy == (0.0, 0.0) { 1.0 } else { ghost };
+            let need = self.need(i, &self.cam);
+            let s = &mut self.slots[i];
+            // The right level, else the nearest better one, else the best of the worse ones.
+            let best = (need..LEVELS.len())
+                .find(|&l| s.tex[l].is_some())
+                .or_else(|| (0..need).rev().find(|&l| s.tex[l].is_some()));
+            if let Some(l) = best {
+                s.used[l] = self.frame;
+            }
+            items.push((r, alpha, i, best));
+        }
+        let items: Vec<(Rect, f32, Paint)> = items
+            .into_iter()
+            .map(|(r, alpha, i, best)| {
+                let s = &self.slots[i];
+                let paint = match best {
+                    Some(l) => Paint::Photo(s.tex[l].as_ref().unwrap()),
+                    None if s.failed => Paint::Broken,
+                    None => Paint::Loading,
+                };
+                (r, alpha, paint)
+            })
+            .collect();
+        self.gpu.draw(view, screen, &items);
+    }
+
+    /// All visible photos are shown in the needed quality (or cannot be read).
+    pub fn sharp(&self) -> bool {
+        let area = Rect { x: 0.0, y: 0.0, w: self.screen.0, h: self.screen.1 };
+        let copies = self.copies(&self.cam, self.is_focused());
+        self.cam == self.target
+            && (0..self.photos.len()).all(|i| {
+                !copies.iter().any(|&c| self.place(i, &self.cam, c).intersects(&area))
+                    || self.slots[i].failed
+                    || self.slots[i].tex[self.need(i, &self.cam)].is_some()
+            })
+    }
+
+    pub fn idle(&self) -> bool {
+        self.upload.is_none() && self.loader.idle()
+    }
+
+    pub fn photo_rect(&self, i: usize) -> Rect {
+        self.cam.to_screen(&self.grid.rects[i], self.screen)
+    }
+
+    /// 1:1 scale with the top left corner of the photo in the corner of the screen.
+    pub fn one_to_one(&mut self, i: usize) {
+        let r = self.grid.rects[i];
+        let upp = r.w / self.photos[i].size.0 as f64;
+        self.target = Camera {
+            x: r.x + self.screen.0 / 2.0 * upp,
+            y: r.y + self.screen.1 / 2.0 * upp,
+            upp,
+        };
+        self.cam = self.target;
+        self.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Twenty photos without a window. None if the machine has no GPU.
+    fn viewer(name: &str) -> Option<Viewer> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let gpu = Gpu::new(&adapter, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let d = std::env::temp_dir().join(format!("riv-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..20 {
+            image::RgbImage::new(30, 20).save(d.join(format!("{i}.png"))).unwrap();
+        }
+        let (photos, _) = crate::loader::scan(std::slice::from_ref(&d));
+        std::fs::remove_dir_all(&d).unwrap();
+        Some(Viewer::new(photos, gpu, d, 1, (1920.0, 1080.0), Arc::new(|| ())))
+    }
+
+    #[test]
+    fn chosen_columns_survive_a_resize() {
+        let Some(mut v) = viewer("columns") else { return };
+        v.columns(1);
+        let chosen = v.cols();
+        v.resize(1900, 1000);
+        assert_eq!(v.cols(), chosen);
+    }
+
+    #[test]
+    fn tilting_the_wheel_keeps_the_way_back() {
+        let Some(mut v) = viewer("tilt") else { return };
+        let grid = v.target;
+        let r = v.photo_rect(7);
+        v.cursor(r.x + 5.0, r.y + 5.0);
+        v.double_click();
+        assert!(v.target.upp < grid.upp / 2.0);
+        v.wheel(0.0);
+        v.double_click();
+        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
+    }
+}
