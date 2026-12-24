@@ -2,7 +2,7 @@
 
 use crate::gpu::{Gpu, Paint, Texture, Upload};
 use crate::layout::{Camera, GAP, Grid, Rect};
-use crate::loader::{Job, LEVELS, Loader, Photo};
+use crate::loader::{FIT, Job, LEVELS, Loader, Photo, Rank};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,12 +14,20 @@ const UPLOAD_STILL: usize = 16 << 20;
 const VRAM_BUDGET: u64 = 1536 << 20;
 /// How many neighboring photos to prepare ahead when viewing up close.
 const AHEAD: usize = 6;
+/// The same for an open photo, as steps (in the last direction, across it), the most likely first.
+const AHEAD_OPEN: [(i64, i64); 7] = [(1, 0), (2, 0), (-1, 0), (3, 0), (4, 0), (0, 1), (0, -1)];
+const AHEAD_LIGHT: [(i64, i64); 10] =
+    [(2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (-1, 0), (-2, 0), (-3, 0)];
+/// The level of a light copy: 1024, it is in the disk cache.
+const LIGHT: usize = 2;
 /// Camera animation speed, 1/s.
 const EASE: f64 = 18.0;
 
 struct Slot {
-    tex: [Option<Texture>; LEVELS.len()],
-    used: [u64; LEVELS.len()],
+    tex: [Option<Texture>; LEVELS],
+    used: [u64; LEVELS],
+    /// The long side of tex[FIT]: after a window resize it is outdated, but still good enough to show.
+    fit: u32,
     failed: bool,
 }
 
@@ -31,7 +39,7 @@ pub struct Viewer {
     threads: usize,
     wake: Arc<dyn Fn() + Send + Sync>,
     slots: Vec<Slot>,
-    upload: Option<(usize, usize, Upload)>,
+    upload: Option<(usize, usize, u32, Upload)>,
     grid: Grid,
     pub screen: (f64, f64),
     pub cam: Camera,
@@ -40,13 +48,15 @@ pub struct Viewer {
     before_focus: Option<Camera>,
     /// The open photo and the view it was opened in.
     focused: Option<(usize, Camera)>,
+    /// The last arrow step as an index difference: photos further that way are prepared first.
+    heading: i64,
     /// How visible the ribbon is: rows continue each other while a photo is open.
     ribbon: f64,
     /// The number of columns was chosen by hand.
     own_cols: bool,
     cursor: (f64, f64),
     /// What the current view needs, according to the last plan().
-    wanted: Vec<[bool; LEVELS.len()]>,
+    wanted: Vec<[bool; LEVELS]>,
     dirty: bool,
     frame: u64,
     pub vram: u64,
@@ -54,7 +64,7 @@ pub struct Viewer {
 }
 
 fn empty_slots(n: usize) -> Vec<Slot> {
-    let slot = || Slot { tex: Default::default(), used: Default::default(), failed: false };
+    let slot = || Slot { tex: Default::default(), used: Default::default(), fit: 0, failed: false };
     std::iter::repeat_with(slot).take(n).collect()
 }
 
@@ -86,6 +96,7 @@ impl Viewer {
             target: zero,
             before_focus: None,
             focused: None,
+            heading: 1,
             ribbon: 0.0,
             own_cols: false,
             cursor: (screen.0 / 2.0, screen.1 / 2.0),
@@ -141,6 +152,7 @@ impl Viewer {
         self.cam = self.target;
         self.before_focus = None;
         self.focused = None;
+        self.heading = 1;
         self.ribbon = 0.0;
         self.dirty = true;
     }
@@ -334,7 +346,8 @@ impl Viewer {
         if r.w < self.screen.0 * 0.5 && r.h < self.screen.1 * 0.5 {
             return self.scroll(dx, dy);
         }
-        let next = i as i64 + dx as i64 + dy as i64 * self.grid.cols as i64;
+        let by = dx as i64 + dy as i64 * self.grid.cols as i64;
+        let next = i as i64 + by;
         if next < 0 || next >= self.photos.len() as i64 {
             return;
         }
@@ -342,6 +355,7 @@ impl Viewer {
             self.before_focus = Some(self.home(self.target.y));
         }
         self.focus(next as usize);
+        self.heading = by;
         // Moving to another row: the camera jumps to the same place in the adjacent copy.
         // The picture does not change, and the new photo is one normal step away.
         let rows = (next as usize / self.grid.cols) as f64 - (i / self.grid.cols) as f64;
@@ -367,6 +381,7 @@ impl Viewer {
         self.cam = self.target;
         self.before_focus = None;
         self.focused = None;
+        self.heading = 1;
         self.ribbon = 0.0;
         self.dirty = true;
     }
@@ -408,19 +423,19 @@ impl Viewer {
     /// Takes finished pictures and sends them to the GPU bit by bit.
     fn pump(&mut self, mut budget: usize) -> bool {
         loop {
-            if let Some((p, l, _)) = self.upload
-                && self.stale(p, l)
+            if let Some((p, l, side, _)) = self.upload
+                && self.stale(p, l, side)
             {
-                let (_, _, u) = self.upload.take().unwrap();
+                let (_, _, _, u) = self.upload.take().unwrap();
                 drop(u.finish());
                 self.loader.done(p, l);
                 self.dirty = true;
             }
-            if let Some((_, _, u)) = &mut self.upload {
+            if let Some((_, _, _, u)) = &mut self.upload {
                 if !self.gpu.step(u, &mut budget) {
                     return true;
                 }
-                let (p, l, u) = self.upload.take().unwrap();
+                let (p, l, side, u) = self.upload.take().unwrap();
                 self.loader.done(p, l);
                 let u = u.finish();
                 self.vram += u.bytes;
@@ -429,17 +444,20 @@ impl Viewer {
                     self.vram -= old.bytes;
                 }
                 self.slots[p].used[l] = self.frame;
+                if l == FIT {
+                    self.slots[p].fit = side;
+                }
                 self.dirty = true;
             }
             let Ok(r) = self.loader.rx.try_recv() else { return false };
-            if self.stale(r.photo, r.level) {
+            if self.stale(r.photo, r.level, r.side) {
                 std::thread::spawn(move || drop(r.mips));
                 self.loader.done(r.photo, r.level);
                 self.dirty = true;
                 continue;
             }
             match r.mips {
-                Ok(m) => self.upload = Some((r.photo, r.level, self.gpu.upload(m))),
+                Ok(m) => self.upload = Some((r.photo, r.level, r.side, self.gpu.upload(m))),
                 Err(e) => {
                     eprintln!("{}: {e}", self.photos[r.photo].path.display());
                     self.slots[r.photo].failed = true;
@@ -451,14 +469,20 @@ impl Viewer {
     }
 
     /// A large picture that is no longer needed would only delay the needed ones.
-    fn stale(&self, photo: usize, level: usize) -> bool {
-        LEVELS[level] > 1024 && !self.wanted[photo][level]
+    fn stale(&self, photo: usize, level: usize, side: u32) -> bool {
+        level > LIGHT && !self.wanted[photo][level] || side != self.photos[photo].side(level, self.screen)
+    }
+
+    /// The level is on the GPU in its current size.
+    fn has(&self, i: usize, level: usize) -> bool {
+        let s = &self.slots[i];
+        s.tex[level].is_some() && (level != FIT || s.fit == self.photos[i].side(FIT, self.screen))
     }
 
     fn need(&self, i: usize, cam: &Camera) -> usize {
         let r = &self.grid.rects[i];
         // A small tolerance: the eye does not notice 5%, but it saves memory.
-        self.photos[i].level_for(r.w.max(r.h) / cam.upp / 1.05)
+        self.photos[i].level_for(r.w.max(r.h) / cam.upp / 1.05, self.screen)
     }
 
     /// Decides what to load (for the view the camera is flying to) and what to evict.
@@ -494,7 +518,7 @@ impl Viewer {
         visible.sort_by(|a, b| a.0.total_cmp(&b.0));
         around.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let mut keep = vec![[false; LEVELS.len()]; self.photos.len()];
+        let mut keep = vec![[false; LEVELS]; self.photos.len()];
         let mut jobs = Vec::new();
         for &(_, i) in &visible {
             keep[i][0] = true;
@@ -514,13 +538,27 @@ impl Viewer {
         // Viewing up close: neighbors beyond the screen edge are loaded in the same quality,
         // but so that some video memory stays free on top of the visible ones.
         let mut ahead = Vec::new();
-        if visible.iter().any(|&(_, i)| LEVELS[self.need(i, &cam)] > 1024) {
-            let mut sum: u64 = visible.iter().map(|&(_, i)| self.photos[i].bytes(self.need(i, &cam))).sum();
-            let mut next: Vec<(f64, usize)> = around.iter().map(|&(_, i, c)| (c, i)).collect();
-            next.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for &(_, i) in next.iter().take(AHEAD) {
-                let l = self.need(i, &cam);
-                sum += self.photos[i].bytes(l);
+        let open = self.focused.filter(|_| self.is_focused()).map(|(i, _)| i);
+        if open.is_some() || visible.iter().any(|&(_, i)| self.need(i, &cam) > LIGHT) {
+            let next: Vec<usize> = match open {
+                Some(i) => self.neighbors(i, &AHEAD_OPEN),
+                None => {
+                    let mut v: Vec<(f64, usize)> = around.iter().map(|&(_, i, c)| (c, i)).collect();
+                    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    v.into_iter().map(|(_, i)| i).take(AHEAD).collect()
+                }
+            };
+            // Fast flipping outruns full quality, so a light copy of more photos comes right after the first one.
+            let light = open.map_or(Vec::new(), |i| self.neighbors(i, &AHEAD_LIGHT));
+            let full = |&i: &usize| (i, self.need(i, &cam));
+            let light = light.iter().map(|&i| (i, self.need(i, &cam).min(LIGHT)));
+            let order = next.iter().take(1).map(full).chain(light).chain(next.iter().skip(1).map(full));
+            let mut sum: u64 = visible.iter().map(|&(_, i)| self.photos[i].bytes(self.need(i, &cam), self.screen)).sum();
+            for (i, l) in order {
+                if keep[i][l] {
+                    continue;
+                }
+                sum += self.photos[i].bytes(l, self.screen);
                 if sum > VRAM_BUDGET / 4 * 3 {
                     break;
                 }
@@ -530,31 +568,41 @@ impl Viewer {
         }
         self.evict(&keep);
         self.wanted = keep;
+        let (photos, screen) = (self.photos.clone(), self.screen);
+        let ranked = |rank| {
+            let photos = &photos;
+            move |(photo, level): (usize, usize)| Job { photo, level, side: photos[photo].side(level, screen), rank }
+        };
+        let mut jobs: Vec<Job> = jobs.into_iter().map(ranked(Rank::Now)).collect();
+        jobs.extend(ahead.into_iter().map(ranked(Rank::Ahead)));
         // The remaining thumbnails are loaded in advance while there is room for them.
         if self.vram < VRAM_BUDGET / 2 {
-            jobs.extend((0..self.photos.len()).map(|i| (i, 0)));
+            jobs.extend((0..self.photos.len()).map(|i| (i, 0)).map(ranked(Rank::Later)));
         }
         let mut seen = std::collections::HashSet::new();
-        jobs.retain(|&(i, l)| {
-            !self.slots[i].failed
-                && self.slots[i].tex[l].is_none()
-                && seen.insert((i, l))
+        jobs.retain(|j| {
+            !self.slots[j.photo].failed
+                && !self.has(j.photo, j.level)
+                && seen.insert((j.photo, j.level))
         });
-        let job = |ahead| move |(photo, level)| Job { photo, level, ahead };
-        let ahead = ahead.into_iter().filter(|&(i, l)| {
-            !self.slots[i].failed && self.slots[i].tex[l].is_none() && !seen.contains(&(i, l))
-        });
-        let jobs = jobs.into_iter().map(job(false)).chain(ahead.map(job(true))).collect();
         self.loader.request(jobs);
     }
 
-    fn evict(&mut self, keep: &[[bool; LEVELS.len()]]) {
+    /// Photos around the open one: `ahead` counts steps in the last direction, `side` is the other axis.
+    fn neighbors(&self, i: usize, steps: &[(i64, i64)]) -> Vec<usize> {
+        let side = if self.heading.abs() == 1 { self.grid.cols as i64 } else { 1 };
+        let at = |&(ahead, across): &(i64, i64)| i as i64 + ahead * self.heading + across * side;
+        let all = 0..self.photos.len() as i64;
+        steps.iter().map(at).filter(|k| all.contains(k)).map(|k| k as usize).collect()
+    }
+
+    fn evict(&mut self, keep: &[[bool; LEVELS]]) {
         if self.vram <= VRAM_BUDGET {
             return;
         }
         let mut old = Vec::new();
         for (i, s) in self.slots.iter().enumerate() {
-            for l in 0..LEVELS.len() {
+            for l in 0..LEVELS {
                 if s.tex[l].is_some() && !keep[i][l] {
                     // Large levels first, thumbnails last.
                     old.push((l == 0, s.used[l], i, l));
@@ -588,7 +636,7 @@ impl Viewer {
             let need = self.need(i, &self.cam);
             let s = &mut self.slots[i];
             // The right level, else the nearest better one, else the best of the worse ones.
-            let best = (need..LEVELS.len())
+            let best = (need..LEVELS)
                 .find(|&l| s.tex[l].is_some())
                 .or_else(|| (0..need).rev().find(|&l| s.tex[l].is_some()));
             if let Some(l) = best {
@@ -619,7 +667,7 @@ impl Viewer {
             && (0..self.photos.len()).all(|i| {
                 !copies.iter().any(|&c| self.place(i, &self.cam, c).intersects(&area))
                     || self.slots[i].failed
-                    || self.slots[i].tex[self.need(i, &self.cam)].is_some()
+                    || self.has(i, self.need(i, &self.cam))
             })
     }
 
@@ -651,17 +699,24 @@ mod tests {
 
     /// Twenty photos without a window. None if the machine has no GPU.
     fn viewer(name: &str) -> Option<Viewer> {
+        let (v, d) = viewer_of(name, 30, 20)?;
+        std::fs::remove_dir_all(d).unwrap();
+        Some(v)
+    }
+
+    /// The same with photos of the given size, which can also be loaded until the folder is removed.
+    fn viewer_of(name: &str, w: u32, h: u32) -> Option<(Viewer, PathBuf)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let gpu = Gpu::new(&adapter, wgpu::TextureFormat::Rgba8UnormSrgb);
         let d = std::env::temp_dir().join(format!("riv-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        for i in 0..20 {
-            image::RgbImage::new(30, 20).save(d.join(format!("{i}.png"))).unwrap();
+        image::RgbImage::new(w, h).save(d.join("0.png")).unwrap();
+        for i in 1..20 {
+            std::fs::copy(d.join("0.png"), d.join(format!("{i}.png"))).unwrap();
         }
         let (photos, _) = crate::loader::scan(std::slice::from_ref(&d));
-        std::fs::remove_dir_all(&d).unwrap();
-        Some(Viewer::new(photos, gpu, d, 1, (1920.0, 1080.0), Arc::new(|| ())))
+        Some((Viewer::new(photos, gpu, d.clone(), 1, (1920.0, 1080.0), Arc::new(|| ())), d))
     }
 
     #[test]
@@ -724,6 +779,40 @@ mod tests {
         let last = at(&v, cols - 1);
         assert!(last.x + last.w <= v.screen.0 && last.x + last.w > v.screen.0 - first.w);
         assert_eq!((v.target.y, v.target.upp), (start.y, start.upp));
+    }
+
+    #[test]
+    fn next_photos_are_prepared_in_the_direction_of_flipping() {
+        let Some((mut v, d)) = viewer_of("ahead", 4000, 2000) else { return };
+        v.resize(3000, 1500);
+        v.show(8);
+        for (dx, open, next) in [(1, 9, [10, 11, 12]), (1, 10, [11, 12, 13]), (-1, 9, [8, 7, 6])] {
+            v.step(dx, 0);
+            v.update(0.0);
+            assert_eq!(v.current(), Some(open));
+            assert!(next.iter().all(|&i| v.wanted[i][FIT]), "photo {open}, step {dx}");
+        }
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn an_open_photo_matches_the_screen_and_follows_a_resize() {
+        let Some((mut v, d)) = viewer_of("fit", 4000, 2000) else { return };
+        for (w, side) in [(3000, 3000), (2600, 2600), (5000, 4000)] {
+            v.resize(w, w / 2);
+            v.show(8);
+            assert!(!v.has(8, FIT) && v.need(8, &v.target) == FIT);
+            // The previous picture stays on screen until the new one is ready.
+            assert_eq!(v.slots[8].tex[FIT].is_some(), w != 3000);
+            let t = std::time::Instant::now();
+            while !v.has(8, FIT) {
+                v.update(0.01);
+                assert!(t.elapsed().as_secs() < 30 && !v.slots[8].failed);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(v.slots[8].fit, side);
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

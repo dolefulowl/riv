@@ -20,12 +20,25 @@ const JPEG_HEAD: u64 = 256 << 10;
 pub struct Job {
     pub photo: usize,
     pub level: usize,
-    /// Ahead of time: taken only when everything visible is already decoded.
-    pub ahead: bool,
+    pub side: u32,
+    pub rank: Rank,
 }
 
-/// The long side for each quality level. The last one is the original.
-pub const LEVELS: [u32; 5] = [256, 512, 1024, 2048, u32::MAX];
+#[derive(Clone, Copy, PartialEq)]
+pub enum Rank {
+    /// Visible, or a thumbnail close to the screen.
+    Now,
+    /// Ahead of time: taken only when everything visible is already decoded.
+    Ahead,
+    /// The remaining thumbnails, when there is nothing better to do.
+    Later,
+}
+
+/// Quality levels, see Photo::side().
+pub const LEVELS: usize = 6;
+const SIDES: [u32; 4] = [256, 512, 1024, 2048];
+/// The level of an open photo: pixel for pixel as on the screen.
+pub const FIT: usize = 4;
 const CACHE_SMALL: u32 = 256;
 const CACHE_BIG: u32 = 1024;
 
@@ -64,16 +77,32 @@ impl Photo {
         self.size.0.max(self.size.1)
     }
 
+    /// The long side of a level. The last one is the original, the one before it fills the screen.
+    pub fn side(&self, level: usize, screen: (f64, f64)) -> u32 {
+        let side = match level {
+            FIT => {
+                let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+                let on_screen = w.max(h) * (screen.0 / w).min(screen.1 / h);
+                (on_screen.round() as u32).max(SIDES[FIT - 1])
+            }
+            l => SIDES.get(l).copied().unwrap_or(u32::MAX),
+        };
+        side.min(self.native())
+    }
+
     /// How much video memory a level takes together with its mipmaps.
-    pub fn bytes(&self, level: usize) -> u64 {
-        let k = (LEVELS[level] as f64 / self.native() as f64).min(1.0);
+    pub fn bytes(&self, level: usize, screen: (f64, f64)) -> u64 {
+        let k = self.side(level, screen) as f64 / self.native() as f64;
         (self.size.0 as f64 * self.size.1 as f64 * k * k * 4.0 * 4.0 / 3.0) as u64
     }
 
-    /// The smallest level that is enough for `side` screen pixels.
-    pub fn level_for(&self, side: f64) -> usize {
-        let native = self.native();
-        LEVELS.iter().position(|&l| l >= native || l as f64 >= side).unwrap_or(LEVELS.len() - 1)
+    /// The smallest level that is enough for `want` screen pixels.
+    pub fn level_for(&self, want: f64, screen: (f64, f64)) -> usize {
+        let enough = |&l: &usize| {
+            let side = self.side(l, screen);
+            side == self.native() || side as f64 >= want
+        };
+        (0..LEVELS).find(enough).unwrap_or(LEVELS - 1)
     }
 }
 
@@ -297,6 +326,7 @@ pub struct Mip {
 pub struct Loaded {
     pub photo: usize,
     pub level: usize,
+    pub side: u32,
     pub mips: Result<Vec<Mip>, String>,
 }
 
@@ -305,6 +335,8 @@ struct Queue {
     /// In ascending priority: the next job is taken from the end.
     jobs: Vec<Job>,
     busy: HashSet<usize>,
+    /// Jobs in progress by rank: Now and Ahead.
+    now: usize,
     ahead: usize,
     /// Taken into work and not shown yet: do not load again.
     issued: HashSet<(usize, usize)>,
@@ -374,7 +406,7 @@ fn worker(
     wake: &dyn Fn(),
 ) {
     loop {
-        let Job { photo, level, ahead } = {
+        let Job { photo, level, side, rank } = {
             let mut q = shared.0.lock().unwrap();
             loop {
                 if q.stop {
@@ -384,24 +416,26 @@ fn worker(
                 if let Some(i) = q
                     .jobs
                     .iter()
-                    .rposition(|j| !q.busy.contains(&j.photo) && (!j.ahead || (q.ahead < MAX_AHEAD && q.busy.len() == q.ahead)))
+                    .rposition(|j| !q.busy.contains(&j.photo) && (j.rank != Rank::Ahead || (q.ahead < MAX_AHEAD && q.now == 0)))
                  {
                     let j = q.jobs.remove(i);
                     q.busy.insert(j.photo);
                     q.issued.insert((j.photo, j.level));
-                    q.ahead += j.ahead as usize;
+                    q.now += (j.rank == Rank::Now) as usize;
+                    q.ahead += (j.rank == Rank::Ahead) as usize;
                     break j;
                 }
                 q = shared.1.wait(q).unwrap();
             }
         };
         let p = &photos[photo];
-        let mips = guarded(|| load(p, level, cache, max_side)).map_err(|e| e.to_string());
-        let sent = tx.send(Loaded { photo, level, mips });
+        let mips = guarded(|| load(p, side, cache, max_side)).map_err(|e| e.to_string());
+        let sent = tx.send(Loaded { photo, level, side, mips });
         {
             let mut q = shared.0.lock().unwrap();
             q.busy.remove(&photo);
-            q.ahead -= ahead as usize;
+            q.now -= (rank == Rank::Now) as usize;
+            q.ahead -= (rank == Rank::Ahead) as usize;
         }
         shared.1.notify_all();
         if sent.is_err() {
@@ -411,8 +445,8 @@ fn worker(
     }
 }
 
-fn load(p: &Photo, level: usize, cache: &Path, max_side: u32) -> Res<Vec<Mip>> {
-    let side = LEVELS[level].min(p.native()).min(max_side);
+fn load(p: &Photo, side: u32, cache: &Path, max_side: u32) -> Res<Vec<Mip>> {
+    let side = side.min(max_side);
     if side > CACHE_BIG || p.native() <= CACHE_BIG {
         return mip_chain(shrink(decode(&p.path, side)?, side)?);
     }
@@ -446,7 +480,8 @@ fn decode_jpeg(bytes: &[u8], side: u32) -> Option<Mip> {
     }
     let info = dec.info()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let scale = [Eighth, Quarter, ThreeEighths, Half, FiveEighths, ThreeQuarters, SevenEighths]
+    // Above a half a full decode is faster: it has a quicker inverse transform.
+    let scale = [Eighth, Quarter, ThreeEighths, Half]
         .into_iter()
         .find(|s| w.max(h) * s.numerator() >= side as usize * s.denominator());
     let f = |v: usize| scale.map_or(v, |s| (v * s.numerator()).div_ceil(s.denominator())) as u32;
