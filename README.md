@@ -2,6 +2,8 @@
 
 A fast viewer for folders of photos on Linux, written in Rust. It shows a whole folder as one grid that you can zoom and pan freely.
 
+![riv opens a folder from the terminal, zooms into photos and goes fullscreen](assets/demo.webp)
+
 The idea is to spend quality only where you look: a photo is loaded at full resolution when it fills the screen, while the rest stay as light copies. This way even a folder of large photos moves smoothly.
 
 ## Features
