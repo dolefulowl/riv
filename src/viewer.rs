@@ -150,16 +150,16 @@ impl Viewer {
         let whole = Rect { x: 0.0, y: 0.0, w: self.grid.w, h: self.grid.h };
         let mut c = Camera::fit(&whole, self.screen, 1.03);
         c.upp = c.upp.min(self.grid.w * 1.03 / self.screen.0);
-        let (lo, hi) = self.ends(c.upp);
+        let (lo, hi) = self.ends(self.grid.h, self.screen.1, c.upp);
         c.y = if lo >= hi { self.grid.h / 2.0 } else { y.clamp(lo, hi) };
         c
     }
 
-    /// Camera heights at which the first and the last row touch the screen edge.
-    fn ends(&self, upp: f64) -> (f64, f64) {
-        let half = self.screen.1 / 2.0 * upp;
+    /// Camera positions along one axis at which the grid touches the screen edges.
+    fn ends(&self, size: f64, screen: f64, upp: f64) -> (f64, f64) {
+        let half = screen / 2.0 * upp;
         let pad = self.grid.w * 0.015;
-        (half - pad, self.grid.h - half + pad)
+        (half - pad, size - half + pad)
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -305,31 +305,34 @@ impl Viewer {
         self.focused = Some((i, c));
     }
 
-    /// Up and down arrows in the grid: the view moves by a row and lines up with it.
-    fn scroll(&mut self, dy: i32) {
-        let (lo, hi) = self.ends(self.target.upp);
-        // Nothing to scroll when all rows are on screen.
-        if dy == 0 || lo >= hi {
-            return;
-        }
-        let height = -self.grid.wrap.1;
-        let (y, row) = (self.target.y, (self.target.y - lo) / height);
-        // A row that is almost lined up already does not count as a step.
-        let to = |row: f64| (lo + row * height).clamp(lo, hi);
-        self.target.y = if dy > 0 {
-            to((row + 0.3).floor() + 1.0).max(y)
-        } else {
-            to((row - 0.3).ceil() - 1.0).min(y)
-        };
+    /// Arrows in the grid: the view moves by a row or a column and lines up with it.
+    fn scroll(&mut self, dx: i32, dy: i32) {
+        let (t, g) = (self.target, &self.grid);
+        let x = self.shifted(t.x, dx, g.w, self.screen.0, 1.0 + GAP);
+        let y = self.shifted(t.y, dy, g.h, self.screen.1, -g.wrap.1);
+        self.target = Camera { x, y, ..t };
         self.dirty = true;
     }
 
-    /// Arrow keys. Up close the neighboring photo fills the screen, in the grid the rows scroll.
+    /// One axis of scroll(): the new camera position after a step of one cell.
+    fn shifted(&self, at: f64, step: i32, size: f64, screen: f64, cell: f64) -> f64 {
+        let (lo, hi) = self.ends(size, screen, self.target.upp);
+        // Nothing to scroll when everything fits; the margin absorbs rounding.
+        if step == 0 || hi - lo < 1e-6 {
+            return at;
+        }
+        let n = (at - lo) / cell;
+        let to = |n: f64| (lo + n * cell).clamp(lo, hi);
+        // A cell that is almost lined up already does not count as a step.
+        if step > 0 { to((n + 0.3).floor() + 1.0).max(at) } else { to((n - 0.3).ceil() - 1.0).min(at) }
+    }
+
+    /// Arrow keys. Up close the neighboring photo fills the screen, in the grid the view scrolls.
     pub fn step(&mut self, dx: i32, dy: i32) {
         let Some(i) = self.current() else { return };
         let r = self.target.to_screen(&self.grid.rects[i], self.screen);
         if r.w < self.screen.0 * 0.5 && r.h < self.screen.1 * 0.5 {
-            return self.scroll(dy);
+            return self.scroll(dx, dy);
         }
         let next = i as i64 + dx as i64 + dy as i64 * self.grid.cols as i64;
         if next < 0 || next >= self.photos.len() as i64 {
@@ -686,7 +689,7 @@ mod tests {
         let first = at(&v, 0);
         v.step(1, 0);
         v.step(-1, 0);
-        assert_eq!(v.target, top, "left and right do nothing in the grid");
+        assert_eq!(v.target, top, "all columns are on screen");
         v.step(0, 1);
         assert!((at(&v, 3).y - first.y).abs() < 1e-6, "the second row took the place of the first");
         assert_eq!((v.target.x, v.target.upp), (top.x, top.upp));
@@ -701,6 +704,26 @@ mod tests {
         assert!(last.y + last.h <= v.screen.1 && last.y + last.h > v.screen.1 - first.h);
         (0..100).for_each(|_| v.step(0, -1));
         assert_eq!(v.target, top, "back at the very top");
+    }
+
+    #[test]
+    fn arrows_scroll_a_zoomed_grid_by_columns() {
+        let Some(mut v) = viewer("cols") else { return };
+        let cols = v.cols();
+        assert!(cols > 3);
+        // Not with the wheel: it does not let such tiny photos grow.
+        v.target.upp /= 1.5;
+        let start = v.target;
+        let at = |v: &Viewer, i: usize| v.target.to_screen(&v.grid.rects[i], v.screen);
+        (0..100).for_each(|_| v.step(-1, 0));
+        let first = at(&v, 0);
+        assert!(first.x >= 0.0 && first.x < first.w);
+        v.step(1, 0);
+        assert!((at(&v, 1).x - first.x).abs() < 1e-6, "the second column took the place of the first");
+        (0..100).for_each(|_| v.step(1, 0));
+        let last = at(&v, cols - 1);
+        assert!(last.x + last.w <= v.screen.0 && last.x + last.w > v.screen.0 - first.w);
+        assert_eq!((v.target.y, v.target.upp), (start.y, start.upp));
     }
 
     #[test]
