@@ -44,6 +44,7 @@ riv --open photo.jpg           # open a photo and browse its folder
 | Left button | move |
 | Double click | fit a photo to the screen, again to go back |
 | Arrows | neighboring photo, when one is open |
+| `↑` / `↓` in the grid | move by a row |
 | `+` / `-` | number of columns |
 | `Q` / `Esc` | quit |
 
