@@ -44,7 +44,7 @@ riv --open photo.jpg           # open a photo and browse its folder
 | Left button | move |
 | Double click | fit a photo to the screen, again to go back |
 | Right `Shift` | one step back: close view, whole photo, grid |
-| `:` | browse folders |
+| `Backspace` or `:` | browse folders, one level up |
 | `Q` / `Esc` | quit |
 
 The other keys depend on what is on the screen:
@@ -56,7 +56,7 @@ The other keys depend on what is on the screen:
 | `Del` / `End` | | zoom in | zoom in / out |
 | `+` / `-` | number of columns | zoom in | zoom in / out |
 
-`:` shows the neighboring folders as tiles with covers. The number is how many photos a folder has.
+`Backspace` or `:` shows the neighboring folders as tiles with covers. The number is how many photos a folder has.
 
 | Input in the folders | Action |
 |---|---|

@@ -284,7 +284,8 @@ impl ApplicationHandler<Event> for App {
                 }
                 // The position too: in the Russian layout this key gives a letter.
                 let colon = self.mods.shift_key() && event.physical_key == PhysicalKey::Code(KeyCode::Semicolon);
-                if colon || event.logical_key.as_ref() == Key::Character(":") {
+                let up = event.logical_key == Key::Named(NamedKey::Backspace) && !event.repeat;
+                if colon || up || event.logical_key.as_ref() == Key::Character(":") {
                     if self.font.is_none() {
                         match Font::system() {
                             Ok(f) => self.font = Some(f),
@@ -372,6 +373,8 @@ impl View {
             Key::Named(NamedKey::ArrowRight) => p.step(1, 0, t.cols()),
             Key::Named(NamedKey::Tab) if mods.shift_key() => p.parent(),
             Key::Named(NamedKey::Tab) => p.inside(),
+            // A long press erases the text or opens the folders, but does not run up the tree.
+            Key::Named(NamedKey::Backspace) if event.repeat && p.filter.is_empty() => {}
             Key::Named(NamedKey::Backspace) => p.backspace(),
             // Not on repeat: a long press must not run down the tree.
             Key::Named(NamedKey::Enter) if event.repeat => {}
