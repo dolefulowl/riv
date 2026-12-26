@@ -46,6 +46,8 @@ pub struct Viewer {
     pub target: Camera,
     /// The view before the double click, to return to.
     before_focus: Option<Camera>,
+    /// The photo that filled the screen before the 1:1 view, to return to.
+    before_actual: Option<usize>,
     /// The open photo and the view it was opened in.
     focused: Option<(usize, Camera)>,
     /// The last arrow step as an index difference: photos further that way are prepared first.
@@ -97,6 +99,7 @@ impl Viewer {
             cam: zero,
             target: zero,
             before_focus: None,
+            before_actual: None,
             focused: None,
             heading: 1,
             ribbon: 0.0,
@@ -154,6 +157,7 @@ impl Viewer {
         self.target = self.home(0.0);
         self.cam = self.target;
         self.before_focus = None;
+        self.before_actual = None;
         self.focused = None;
         self.heading = 1;
         self.ribbon = 0.0;
@@ -215,6 +219,7 @@ impl Viewer {
         let upp = (self.target.upp * 1.25f64.powf(-steps)).clamp(min, max.max(min));
         self.target.zoom_at(self.cursor, self.screen, upp);
         self.before_focus = None;
+        self.before_actual = None;
         self.moved();
         if steps < 0.0 {
             // When zooming out, the grid returns to the center instead of staying at the side.
@@ -244,6 +249,7 @@ impl Viewer {
     }
 
     pub fn double_click(&mut self) {
+        self.before_actual = None;
         if let Some(mut c) = self.before_focus.take() {
             // After arrow keys the photo may be outside the old view: move the view to it.
             if let Some(i) = self.current() {
@@ -260,6 +266,45 @@ impl Viewer {
             if let Some(i) = self.grid.hit(w.0, w.1) {
                 self.before_focus = Some(self.target);
                 self.focus(i);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Shows a photo at 1:1, one photo pixel per screen pixel: the open one, or the one under the cursor.
+    pub fn actual_size(&mut self) {
+        let w = self.target.to_world(self.cursor, self.screen);
+        let open = self.focused.filter(|_| self.is_focused()).map(|(i, _)| i);
+        let Some(i) = open.or_else(|| self.grid.hit(w.0, w.1)).or_else(|| self.nearest()) else { return };
+        let r = self.grid.rects[i];
+        let upp = r.w / self.photos[i].size.0 as f64;
+        if (self.target.upp / upp - 1.0).abs() < 1e-9 {
+            return;
+        }
+        self.before_focus.get_or_insert(self.target);
+        self.before_actual = open;
+        // The point under the cursor stays there, but no space is wasted beyond the photo.
+        self.target.zoom_at(self.cursor, self.screen, upp);
+        let axis = |c: f64, start: f64, size: f64, screen: f64| {
+            let half = screen / 2.0 * upp;
+            if size <= half * 2.0 { start + size / 2.0 } else { c.clamp(start + half, start + size - half) }
+        };
+        self.target.x = axis(self.target.x, r.x, r.w, self.screen.0);
+        self.target.y = axis(self.target.y, r.y, r.h, self.screen.1);
+        self.dirty = true;
+    }
+
+    /// One step back: from 1:1 to the photo that filled the screen, from a photo to the grid.
+    pub fn back(&mut self) {
+        if let Some(i) = self.before_actual {
+            self.focus(i);
+        } else if self.before_focus.is_some() {
+            self.double_click();
+        } else {
+            // After the wheel there is no view to return to.
+            let home = self.home(self.target.y);
+            if self.target.upp < home.upp * 0.999 {
+                self.target = home;
             }
         }
         self.dirty = true;
@@ -317,6 +362,7 @@ impl Viewer {
             c.x = c.x.min(r.x + r.w + GAP - half);
         }
         self.target = c;
+        self.before_actual = None;
         self.focused = Some((i, c));
     }
 
@@ -383,6 +429,7 @@ impl Viewer {
         self.target = self.home(near.map_or(0.0, |i| self.grid.rects[i].center().1));
         self.cam = self.target;
         self.before_focus = None;
+        self.before_actual = None;
         self.focused = None;
         self.heading = 1;
         self.ribbon = 0.0;
@@ -827,6 +874,55 @@ mod tests {
             assert_eq!(v.slots[8].fit, side);
         }
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn actual_size_and_back() {
+        let Some((mut v, d)) = viewer_of("actual", 4000, 3000) else { return };
+        std::fs::remove_dir_all(d).unwrap();
+        let grid = v.target;
+        v.back();
+        assert_eq!(v.target, grid, "nowhere to go back from the grid");
+
+        // From the grid: the photo under the cursor, and the same point of it.
+        let at = |v: &Viewer, i: usize| v.target.to_screen(&v.grid.rects[i], v.screen);
+        let r = at(&v, 7);
+        let c = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        v.cursor(c.0, c.1);
+        v.actual_size();
+        let big = at(&v, 7);
+        assert!((big.w - 4000.0).abs() < 1e-6 && (big.h - 3000.0).abs() < 1e-6);
+        assert!((big.x + big.w * 0.5 - c.0).abs() < 1e-6 && (big.y + big.h * 0.5 - c.1).abs() < 1e-6);
+        let full = v.target;
+        v.actual_size();
+        assert_eq!(v.target, full, "a second press changes nothing");
+        v.drag(-50.0, 20.0);
+        v.back();
+        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
+
+        // From an open photo: back to it, then to the grid. The corner does not show other photos.
+        v.show(7);
+        let open = v.target;
+        v.cursor(0.0, 0.0);
+        v.actual_size();
+        let big = at(&v, 7);
+        assert!(big.x <= 1e-6 && big.y <= 1e-6 && (big.w - 4000.0).abs() < 1e-6);
+        v.back();
+        assert_eq!(v.target, open);
+        v.back();
+        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
+
+        // After the arrows the old photo is forgotten.
+        v.show(7);
+        v.actual_size();
+        v.step(1, 0);
+        v.back();
+        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
+
+        // After the wheel there is no remembered view, but there is still a way out.
+        v.wheel(3.0);
+        v.back();
+        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
     }
 
     #[test]

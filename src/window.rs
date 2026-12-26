@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
@@ -62,8 +62,9 @@ struct App {
     last_frame: Option<Instant>,
     cursor: (f64, f64),
     pressed: bool,
-    ctrl: bool,
-    shift: bool,
+    mods: ModifiersState,
+    /// Right Shift is down and nothing else has been pressed with it.
+    lone_shift: bool,
     /// Loaded when the prompt is first opened.
     font: Option<Font>,
     last_click: Option<(Instant, (f64, f64))>,
@@ -98,8 +99,8 @@ pub fn run(
         last_frame: None,
         cursor: (0.0, 0.0),
         pressed: false,
-        ctrl: false,
-        shift: false,
+        mods: ModifiersState::empty(),
+        lone_shift: false,
         font: None,
         last_click: None,
     };
@@ -204,16 +205,34 @@ impl ApplicationHandler<Event> for App {
                 v.viewer.double_click();
             }
             WindowEvent::ModifiersChanged(m) => {
-                (self.ctrl, self.shift) = (m.state().control_key(), m.state().shift_key());
+                self.mods = m.state();
                 return;
             }
+            WindowEvent::Focused(false) => {
+                self.lone_shift = false;
+                return;
+            }
+            // On release: otherwise typing a colon with this Shift would also zoom out.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Released
+                    && event.physical_key == PhysicalKey::Code(KeyCode::ShiftRight) =>
+            {
+                if !std::mem::take(&mut self.lone_shift) || v.prompt.is_some() {
+                    return;
+                }
+                v.viewer.back();
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if !event.repeat {
+                    self.lone_shift = event.physical_key == PhysicalKey::Code(KeyCode::ShiftRight)
+                        && (self.mods - ModifiersState::SHIFT).is_empty();
+                }
                 if v.prompt.is_some() {
-                    v.prompt_key(&event, self.ctrl, &self.proxy);
+                    v.prompt_key(&event, self.mods.control_key(), &self.proxy);
                     return v.window.request_redraw();
                 }
                 // The position too: in the Russian layout this key gives a letter.
-                let colon = self.shift && event.physical_key == PhysicalKey::Code(KeyCode::Semicolon);
+                let colon = self.mods.shift_key() && event.physical_key == PhysicalKey::Code(KeyCode::Semicolon);
                 if colon || event.logical_key.as_ref() == Key::Character(":") {
                     if self.font.is_none() {
                         match Font::system() {
@@ -231,6 +250,8 @@ impl ApplicationHandler<Event> for App {
                 match event.logical_key.as_ref() {
                     // Not on repeat: a long press that closes the prompt must not quit as well.
                     Key::Named(NamedKey::Escape) if !event.repeat => return el.exit(),
+                    // Not on repeat: Enter may still be down after opening a folder.
+                    Key::Named(NamedKey::Enter) if !event.repeat => v.viewer.actual_size(),
                     Key::Named(NamedKey::ArrowLeft) => v.viewer.step(-1, 0),
                     Key::Named(NamedKey::ArrowRight) => v.viewer.step(1, 0),
                     Key::Named(NamedKey::ArrowUp) => v.viewer.step(0, -1),
