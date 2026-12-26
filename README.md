@@ -1,4 +1,4 @@
-# riv
+# riv (Rust Image Viewer)
 
 A fast viewer for folders of photos on Linux, written in Rust. It shows a whole folder as one grid that you can zoom and pan freely.
 
