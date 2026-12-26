@@ -152,20 +152,31 @@ pub fn run(photos: Vec<Photo>, cache: PathBuf, threads: usize, out: &Path) {
     b.report("first opening");
     b.shot(&out.join("1-grid.png"));
 
-    // The folder prompt over the grid, at a common scale of a 4K monitor.
+    // The folder prompt one level above the photos, at a common scale of a 4K monitor.
     let dir = std::path::absolute(&b.v.photos[0].path).unwrap();
     let mut p = crate::prompt::Prompt::new(dir.parent().unwrap(), Arc::new(|| ()));
     p.parent();
-    std::thread::sleep(Duration::from_millis(200));
-    p.poll();
     let font = crate::text::Font::system().expect("no font");
-    let t = Instant::now();
-    b.v.set_overlay(p.panel(&font, 1.5, W));
-    println!("folder prompt: drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-    b.frame();
+    let size = (W as f64, H as f64);
+    let mut tiles = crate::tiles::Tiles::new(&b.v.cache, size, 1.5, Arc::new(|| ()));
+    let (t, view) = (Instant::now(), b.target.create_view(&Default::default()));
+    let mut worst = 0f64;
+    loop {
+        p.poll();
+        tiles.update(size, 1.5);
+        let f = Instant::now();
+        let more = tiles.render(&mut b.v.gpu, &view, size, &font, &p);
+        worst = worst.max(f.elapsed().as_secs_f64() * 1e3);
+        b.wait();
+        if !more && tiles.ready() && t.elapsed().as_secs_f64() > 0.5 {
+            break;
+        }
+        assert!(t.elapsed().as_secs() < 30, "the covers are not ready after 30 s");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    println!("folder prompt: worst frame {worst:.1} ms");
     b.shot(&out.join("6-prompt.png"));
-    b.v.overlay = None;
-    b.times.clear();
+    drop((tiles, p));
 
     // Wheel zoom into the first photo and back while full quality is loading.
     let r = b.v.photo_rect(0);

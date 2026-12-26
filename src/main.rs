@@ -5,6 +5,7 @@ mod loader;
 mod prompt;
 mod single;
 mod text;
+mod tiles;
 mod viewer;
 mod window;
 
@@ -20,8 +21,9 @@ arrows with an open photo: its neighbors, after zooming in: move over the photo,
 Del/End or +/-: zoom an open photo in and out, +/- in the grid: number of columns,
 : (colon): open another folder, q or Esc: quit.
 
-After the colon: type a path, up/down: choose a folder, Tab or right: look inside it,
-left: one level up, Enter: open, Ctrl+W: erase a part, Ctrl+U: erase all, Esc: close.
+After the colon: type a path to filter the folders, arrows: choose a folder,
+Enter: open its photos, Tab: look inside it, right Shift: one level up,
+Ctrl+W: erase a part, Ctrl+U: erase all, Esc: close.
 
   --open <photo>    open a photo and browse its folder; all such launches share one window
   --cache <folder>  where to keep thumbnails (default: ~/.cache/riv)

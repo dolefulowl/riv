@@ -4,6 +4,7 @@ use crate::gpu::Gpu;
 use crate::loader::{self, Photo};
 use crate::prompt::Prompt;
 use crate::text::Font;
+use crate::tiles::Tiles;
 use crate::viewer::Viewer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,8 +51,8 @@ struct View {
     failures: u32,
     config: wgpu::SurfaceConfiguration,
     viewer: Viewer,
-    prompt: Option<Prompt>,
-    /// The picture of the prompt is outdated.
+    prompt: Option<(Prompt, Tiles)>,
+    /// The prompt or the window has changed since the last frame.
     stale: bool,
 }
 
@@ -65,6 +66,8 @@ struct App {
     mods: ModifiersState,
     /// Right Shift is down and nothing else has been pressed with it.
     lone_shift: bool,
+    /// Wheel movement in the folder prompt that is less than a row.
+    scrolled: f64,
     /// Loaded when the prompt is first opened.
     font: Option<Font>,
     last_click: Option<(Instant, (f64, f64))>,
@@ -101,6 +104,7 @@ pub fn run(
         pressed: false,
         mods: ModifiersState::empty(),
         lone_shift: false,
+        scrolled: 0.0,
         font: None,
         last_click: None,
     };
@@ -150,11 +154,13 @@ impl ApplicationHandler<Event> for App {
     fn user_event(&mut self, _: &ActiveEventLoop, ev: Event) {
         if let Some(v) = &mut self.view {
             match ev {
-                Event::Wake => v.stale |= v.prompt.as_mut().is_some_and(Prompt::poll),
+                Event::Wake => v.stale |= v.prompt.as_mut().is_some_and(|(p, _)| p.poll()),
                 Event::Open(photos, start) => v.replace(photos, start),
                 Event::Folder(dir, photos) => {
                     // The prompt may have been closed or moved on meanwhile.
-                    let Some(p) = v.prompt.as_mut().filter(|p| p.opening.as_ref() == Some(&dir)) else { return };
+                    let Some((p, _)) = v.prompt.as_mut().filter(|(p, _)| p.opening.as_ref() == Some(&dir)) else {
+                        return;
+                    };
                     if photos.is_empty() {
                         p.nothing_found();
                         v.stale = true;
@@ -180,15 +186,30 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::CursorMoved { position: p, .. } => {
                 let old = std::mem::replace(&mut self.cursor, (p.x, p.y));
                 v.viewer.cursor(p.x, p.y);
-                if !self.pressed {
+                if !self.pressed || v.prompt.is_some() {
                     return;
                 }
                 v.viewer.drag(p.x - old.0, p.y - old.1);
             }
-            WindowEvent::MouseWheel { delta, .. } => v.viewer.wheel(match delta {
-                MouseScrollDelta::LineDelta(_, y) => y as f64,
-                MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
-            }),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
+                };
+                if let Some((p, t)) = &mut v.prompt {
+                    // A touchpad sends many small steps: they add up to rows.
+                    self.scrolled += steps;
+                    let rows = self.scrolled.trunc();
+                    self.scrolled -= rows;
+                    if rows == 0.0 {
+                        return;
+                    }
+                    p.step(0, -rows as i32, t.cols());
+                    v.stale = true;
+                } else {
+                    v.viewer.wheel(steps);
+                }
+            }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.pressed = state == ElementState::Pressed;
                 if !self.pressed {
@@ -199,6 +220,15 @@ impl ApplicationHandler<Event> for App {
                     now - t < Duration::from_millis(350) && (p.0 - c.0).hypot(p.1 - c.1) < 8.0
                 });
                 self.last_click = if double { None } else { Some((now, c)) };
+                if let Some((p, t)) = &mut v.prompt {
+                    let Some(k) = t.hit(c, p.len()) else { return };
+                    p.select(k);
+                    if double {
+                        v.open_folder(&self.proxy);
+                    }
+                    v.stale = true;
+                    return v.window.request_redraw();
+                }
                 if !double {
                     return;
                 }
@@ -217,10 +247,15 @@ impl ApplicationHandler<Event> for App {
                 if event.state == ElementState::Released
                     && event.physical_key == PhysicalKey::Code(KeyCode::ShiftRight) =>
             {
-                if !std::mem::take(&mut self.lone_shift) || v.prompt.is_some() {
+                if !std::mem::take(&mut self.lone_shift) {
                     return;
                 }
-                v.viewer.back();
+                if let Some((p, _)) = &mut v.prompt {
+                    p.parent();
+                    v.stale = true;
+                } else {
+                    v.viewer.back();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if !event.repeat {
@@ -228,7 +263,7 @@ impl ApplicationHandler<Event> for App {
                         && (self.mods - ModifiersState::SHIFT).is_empty();
                 }
                 if v.prompt.is_some() {
-                    v.prompt_key(&event, self.mods.control_key(), &self.proxy);
+                    v.prompt_key(&event, self.mods, &self.proxy);
                     return v.window.request_redraw();
                 }
                 // The position too: in the Russian layout this key gives a letter.
@@ -281,7 +316,20 @@ impl View {
 
     fn close_prompt(&mut self) {
         self.prompt = None;
-        self.viewer.overlay = None;
+    }
+
+    fn size(&self) -> (f64, f64) {
+        (self.config.width as f64, self.config.height as f64)
+    }
+
+    /// Reads the chosen folder in the background.
+    fn open_folder(&mut self, proxy: &EventLoopProxy<Event>) {
+        let Some(dir) = self.prompt.as_mut().and_then(|(p, _)| p.open()) else { return };
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let photos = loader::scan(std::slice::from_ref(&dir)).0;
+            let _ = proxy.send_event(Event::Folder(dir, photos));
+        });
     }
 
     /// Starts in the folder of the open photo, or of the first one.
@@ -292,30 +340,27 @@ impl View {
         let wake = Arc::new(move || {
             let _ = proxy.send_event(Event::Wake);
         });
-        self.prompt = Some(Prompt::new(photo.parent().unwrap_or(Path::new("/")), wake));
+        let tiles = Tiles::new(&self.viewer.cache, self.size(), self.window.scale_factor(), wake.clone());
+        self.prompt = Some((Prompt::new(photo.parent().unwrap_or(Path::new("/")), wake), tiles));
         self.stale = true;
     }
 
-    fn prompt_key(&mut self, event: &KeyEvent, ctrl: bool, proxy: &EventLoopProxy<Event>) {
-        let Some(p) = &mut self.prompt else { return };
+    fn prompt_key(&mut self, event: &KeyEvent, mods: ModifiersState, proxy: &EventLoopProxy<Event>) {
+        let Some((p, t)) = &mut self.prompt else { return };
         self.stale = true;
         match event.logical_key.as_ref() {
             Key::Named(NamedKey::Escape) => self.close_prompt(),
-            Key::Named(NamedKey::ArrowUp) => p.step(false),
-            Key::Named(NamedKey::ArrowDown) => p.step(true),
-            Key::Named(NamedKey::ArrowLeft) => p.parent(),
-            Key::Named(NamedKey::ArrowRight | NamedKey::Tab) => p.inside(),
+            Key::Named(NamedKey::ArrowUp) => p.step(0, -1, t.cols()),
+            Key::Named(NamedKey::ArrowDown) => p.step(0, 1, t.cols()),
+            Key::Named(NamedKey::ArrowLeft) => p.step(-1, 0, t.cols()),
+            Key::Named(NamedKey::ArrowRight) => p.step(1, 0, t.cols()),
+            Key::Named(NamedKey::Tab) if mods.shift_key() => p.parent(),
+            Key::Named(NamedKey::Tab) => p.inside(),
             Key::Named(NamedKey::Backspace) => p.backspace(),
-            Key::Named(NamedKey::Enter) => {
-                if let Some(dir) = p.open() {
-                    let proxy = proxy.clone();
-                    std::thread::spawn(move || {
-                        let photos = loader::scan(std::slice::from_ref(&dir)).0;
-                        let _ = proxy.send_event(Event::Folder(dir, photos));
-                    });
-                }
-            }
-            _ if ctrl => match event.physical_key {
+            // Not on repeat: a long press must not run down the tree.
+            Key::Named(NamedKey::Enter) if event.repeat => {}
+            Key::Named(NamedKey::Enter) => self.open_folder(proxy),
+            _ if mods.control_key() => match event.physical_key {
                 PhysicalKey::Code(KeyCode::KeyW) => p.erase_part(),
                 PhysicalKey::Code(KeyCode::KeyU) => p.clear(),
                 _ => {}
@@ -378,12 +423,18 @@ impl App {
         let now = Instant::now();
         // After idling, the first animation step is a normal one, not a jump.
         let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f64().min(0.05));
-        if let (true, Some(p), Some(font)) = (v.stale, &v.prompt, &self.font) {
-            v.viewer.set_overlay(p.panel(font, v.window.scale_factor(), v.config.width));
-        }
-        v.stale = false;
-        let more = v.viewer.update(dt);
-        v.viewer.render(&frame.texture.create_view(&Default::default()));
+        let (view, size) = (frame.texture.create_view(&Default::default()), v.size());
+        let more = if let (Some((p, t)), Some(font)) = (&mut v.prompt, &self.font) {
+            // The photos wait behind the prompt, so all the threads and the disk are for the covers.
+            if std::mem::take(&mut v.stale) {
+                t.update(size, v.window.scale_factor());
+            }
+            t.render(&mut v.viewer.gpu, &view, size, font, p)
+        } else {
+            let more = v.viewer.update(dt);
+            v.viewer.render(&view);
+            more
+        };
         v.window.pre_present_notify();
         v.viewer.gpu.queue.present(frame);
         self.last_frame = more.then_some(now);

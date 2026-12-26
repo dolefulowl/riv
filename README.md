@@ -56,15 +56,15 @@ The other keys depend on what is on the screen:
 | `Del` / `End` | | zoom in | zoom in / out |
 | `+` / `-` | number of columns | zoom in | zoom in / out |
 
-After `:` type a path or walk through the folders. The number on the right is how many photos a folder has.
+After `:` the folders are shown as tiles with covers. The number is how many photos a folder has.
 
 | Input after `:` | Action |
 |---|---|
-| Text | filter the folders |
-| Up / Down | choose a folder |
-| `Tab` / Right | look inside it |
-| Left | one level up |
-| `Enter` | open it as a grid |
+| Text | type a path, filter the folders |
+| Arrows, wheel, click | choose a folder |
+| `Enter`, double click | open its photos, or look inside if it has none |
+| `Tab` | look inside |
+| Right `Shift`, `Shift+Tab` | one level up |
 | `Ctrl+W` / `Ctrl+U` | erase the last part / everything |
 | `Esc` | close the prompt |
 

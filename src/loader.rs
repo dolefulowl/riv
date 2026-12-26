@@ -279,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn covers_are_cut_to_one_shape() {
+        let d = folder("cover");
+        for (w, h, want) in [(90, 200, (90, 60)), (300, 60, (90, 60)), (1, 50, (1, 1))] {
+            let p = d.join("a.png");
+            image::RgbImage::new(w, h).save(&p).unwrap();
+            let m = &cover(&p, &d, 1.5).unwrap()[0];
+            assert_eq!(((m.w, m.h), m.data.len()), (want, (m.w * m.h * 4) as usize));
+        }
+        fs::write(d.join("bad.png"), "not a picture").unwrap();
+        assert!(cover(&d.join("bad.png"), &d, 1.5).is_none());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn hidden_files_are_skipped_unless_asked_for() {
         let d = folder("hidden");
         for n in ["a.png", ".b.png"] {
@@ -461,6 +475,21 @@ fn load(p: &Photo, side: u32, cache: &Path, max_side: u32) -> Res<Vec<Mip>> {
     let _ = save(&big, &file(CACHE_BIG));
     let _ = save(&small, &file(CACHE_SMALL));
     mip_chain(if side <= CACHE_SMALL { small } else { shrink(big, side)? })
+}
+
+/// A small picture for a folder cover, cut to the given width to height ratio.
+/// The thumbnail cache is shared with the grid, so opening the folder later is faster.
+pub fn cover(path: &Path, cache: &Path, aspect: f64) -> Option<Vec<Mip>> {
+    let cut = || {
+        let m = load(&Photo::open(path)?, 512, cache, u32::MAX)?.swap_remove(0);
+        let (w, h) = (m.w as f64, m.h as f64);
+        let (w, h) = ((h * aspect).min(w).round().max(1.0) as u32, (w / aspect).min(h).round().max(1.0) as u32);
+        let (x, y, stride) = ((m.w - w) as usize / 2, (m.h - h) as usize / 2, m.w as usize * 4);
+        let rows = m.data.chunks_exact(stride).skip(y).take(h as usize);
+        let data = rows.flat_map(|r| &r[x * 4..(x + w as usize) * 4]).copied().collect();
+        mip_chain(Mip { w, h, data })
+    };
+    guarded(cut).ok()
 }
 
 /// Decodes a JPEG already reduced: extra pixels are neither computed nor stored.

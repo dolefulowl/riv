@@ -2,7 +2,7 @@
 
 use crate::gpu::{Gpu, Paint, Texture, Upload};
 use crate::layout::{Camera, GAP, Grid, Rect};
-use crate::loader::{FIT, Job, LEVELS, Loader, Mip, Photo, Rank};
+use crate::loader::{FIT, Job, LEVELS, Loader, Photo, Rank};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -48,7 +48,7 @@ pub struct Viewer {
     pub photos: Arc<Vec<Photo>>,
     pub gpu: Gpu,
     loader: Loader,
-    cache: PathBuf,
+    pub cache: PathBuf,
     threads: usize,
     wake: Arc<dyn Fn() + Send + Sync>,
     slots: Vec<Slot>,
@@ -76,8 +76,6 @@ pub struct Viewer {
     frame: u64,
     pub vram: u64,
     pub peak_vram: u64,
-    /// Drawn over the photos, in screen pixels.
-    pub overlay: Option<(Rect, Texture)>,
 }
 
 fn empty_slots(n: usize) -> Vec<Slot> {
@@ -123,7 +121,6 @@ impl Viewer {
             frame: 0,
             vram: 0,
             peak_vram: 0,
-            overlay: None,
         };
         v.reset_grid();
         v
@@ -800,18 +797,7 @@ impl Viewer {
                 items.push((Rect { x, y, w, h }, 1.0, Paint::Frame));
             }
         }
-        if let Some((r, t)) = &self.overlay {
-            items.push((*r, 1.0, Paint::Photo(t)));
-        }
         self.gpu.draw(view, screen, &items);
-    }
-
-    /// Puts a picture over the photos, in the bottom left corner.
-    pub fn set_overlay(&mut self, m: Mip) {
-        let (w, h) = (m.w as f64, m.h as f64);
-        let mut u = self.gpu.upload(vec![m]);
-        self.gpu.step(&mut u, &mut { usize::MAX });
-        self.overlay = Some((Rect { x: 0.0, y: self.screen.1 - h, w, h }, u.finish()));
     }
 
     /// All visible photos are shown in the needed quality (or cannot be read).
