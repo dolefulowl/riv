@@ -2,7 +2,9 @@ mod bench;
 mod gpu;
 mod layout;
 mod loader;
+mod prompt;
 mod single;
+mod text;
 mod viewer;
 mod window;
 
@@ -14,7 +16,10 @@ const HELP: &str = "riv - view a folder of photos as a grid
 
 Wheel: zoom to the cursor, left button: move, double click: fit a photo to the screen,
 arrows: neighboring photo when one is open, in the grid move by a row or a column,
-+/-: number of columns, q or Esc: quit.
++/-: number of columns, : (colon): open another folder, q or Esc: quit.
+
+After the colon: type a path, up/down: choose a folder, Tab or right: look inside it,
+left: one level up, Enter: open, Ctrl+W: erase a part, Ctrl+U: erase all, Esc: close.
 
   --open <photo>    open a photo and browse its folder; all such launches share one window
   --cache <folder>  where to keep thumbnails (default: ~/.cache/riv)

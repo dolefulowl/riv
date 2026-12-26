@@ -152,6 +152,21 @@ pub fn run(photos: Vec<Photo>, cache: PathBuf, threads: usize, out: &Path) {
     b.report("first opening");
     b.shot(&out.join("1-grid.png"));
 
+    // The folder prompt over the grid, at a common scale of a 4K monitor.
+    let dir = std::path::absolute(&b.v.photos[0].path).unwrap();
+    let mut p = crate::prompt::Prompt::new(dir.parent().unwrap(), Arc::new(|| ()));
+    p.parent();
+    std::thread::sleep(Duration::from_millis(200));
+    p.poll();
+    let font = crate::text::Font::system().expect("no font");
+    let t = Instant::now();
+    b.v.set_overlay(p.panel(&font, 1.5, W));
+    println!("folder prompt: drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    b.frame();
+    b.shot(&out.join("6-prompt.png"));
+    b.v.overlay = None;
+    b.times.clear();
+
     // Wheel zoom into the first photo and back while full quality is loading.
     let r = b.v.photo_rect(0);
     b.v.cursor(r.x + r.w * 0.4, r.y + r.h * 0.4);

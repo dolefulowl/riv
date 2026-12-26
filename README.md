@@ -46,7 +46,20 @@ riv --open photo.jpg           # open a photo and browse its folder
 | Arrows | neighboring photo, when one is open |
 | Arrows in the grid | move by a row or a column, if there is more beyond the screen |
 | `+` / `-` | number of columns |
+| `:` | open another folder |
 | `Q` / `Esc` | quit |
+
+After `:` type a path or walk through the folders. The number on the right is how many photos a folder has.
+
+| Input after `:` | Action |
+|---|---|
+| Text | filter the folders |
+| Up / Down | choose a folder |
+| `Tab` / Right | look inside it |
+| Left | one level up |
+| `Enter` | open it as a grid |
+| `Ctrl+W` / `Ctrl+U` | erase the last part / everything |
+| `Esc` | close the prompt |
 
 Subfolders and hidden files are skipped. Run `riv --help` for all options.
 

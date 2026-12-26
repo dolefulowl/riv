@@ -176,7 +176,7 @@ pub fn scan(args: &[PathBuf]) -> (Vec<Photo>, Vec<String>) {
 }
 
 /// Sort key matching the file manager: "photo 2" goes before "photo 10".
-fn natural(name: &str) -> Vec<(bool, usize, String)> {
+pub fn natural(name: &str) -> Vec<(bool, usize, String)> {
     let mut v: Vec<(bool, usize, String)> = Vec::new();
     for c in name.to_lowercase().chars() {
         let text = !c.is_ascii_digit();
@@ -308,7 +308,7 @@ mod tests {
     }
 }
 
-fn is_image(p: &Path) -> bool {
+pub fn is_image(p: &Path) -> bool {
     // Hidden files stay hidden, as in the file manager.
     if p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b".")) {
         return false;

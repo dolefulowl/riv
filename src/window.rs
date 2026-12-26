@@ -2,13 +2,15 @@
 
 use crate::gpu::Gpu;
 use crate::loader::{self, Photo};
+use crate::prompt::Prompt;
+use crate::text::Font;
 use crate::viewer::Viewer;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
@@ -22,6 +24,8 @@ enum Event {
     Wake,
     /// Another photo was opened from the file manager.
     Open(Vec<Photo>, Option<usize>),
+    /// The folder chosen in the prompt has been read.
+    Folder(PathBuf, Vec<Photo>),
 }
 
 struct Start {
@@ -46,6 +50,9 @@ struct View {
     failures: u32,
     config: wgpu::SurfaceConfiguration,
     viewer: Viewer,
+    prompt: Option<Prompt>,
+    /// The picture of the prompt is outdated.
+    stale: bool,
 }
 
 struct App {
@@ -55,6 +62,10 @@ struct App {
     last_frame: Option<Instant>,
     cursor: (f64, f64),
     pressed: bool,
+    ctrl: bool,
+    shift: bool,
+    /// Loaded when the prompt is first opened.
+    font: Option<Font>,
     last_click: Option<(Instant, (f64, f64))>,
 }
 
@@ -87,6 +98,9 @@ pub fn run(
         last_frame: None,
         cursor: (0.0, 0.0),
         pressed: false,
+        ctrl: false,
+        shift: false,
+        font: None,
         last_click: None,
     };
     el.run_app(&mut app).expect("window error");
@@ -128,14 +142,25 @@ impl ApplicationHandler<Event> for App {
             viewer.show(i);
         }
         window.request_redraw();
-        self.view = Some(View { window, instance, surface: Some(surface), failures: 0, config, viewer });
+        let surface = Some(surface);
+        self.view = Some(View { window, instance, surface, failures: 0, config, viewer, prompt: None, stale: false });
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, ev: Event) {
         if let Some(v) = &mut self.view {
-            if let Event::Open(photos, start) = ev {
-                v.window.set_title(&title(photos.len()));
-                v.viewer.replace(photos, start);
+            match ev {
+                Event::Wake => v.stale |= v.prompt.as_mut().is_some_and(Prompt::poll),
+                Event::Open(photos, start) => v.replace(photos, start),
+                Event::Folder(dir, photos) => {
+                    // The prompt may have been closed or moved on meanwhile.
+                    let Some(p) = v.prompt.as_mut().filter(|p| p.opening.as_ref() == Some(&dir)) else { return };
+                    if photos.is_empty() {
+                        p.nothing_found();
+                        v.stale = true;
+                    } else {
+                        v.replace(photos, None);
+                    }
+                }
             }
             v.window.request_redraw();
         }
@@ -149,6 +174,7 @@ impl ApplicationHandler<Event> for App {
                 (v.config.width, v.config.height) = (s.width.max(1), s.height.max(1));
                 v.configure();
                 v.viewer.resize(s.width, s.height);
+                v.stale = true;
             }
             WindowEvent::CursorMoved { position: p, .. } => {
                 let old = std::mem::replace(&mut self.cursor, (p.x, p.y));
@@ -177,13 +203,34 @@ impl ApplicationHandler<Event> for App {
                 }
                 v.viewer.double_click();
             }
+            WindowEvent::ModifiersChanged(m) => {
+                (self.ctrl, self.shift) = (m.state().control_key(), m.state().shift_key());
+                return;
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                if v.prompt.is_some() {
+                    v.prompt_key(&event, self.ctrl, &self.proxy);
+                    return v.window.request_redraw();
+                }
+                // The position too: in the Russian layout this key gives a letter.
+                let colon = self.shift && event.physical_key == PhysicalKey::Code(KeyCode::Semicolon);
+                if colon || event.logical_key.as_ref() == Key::Character(":") {
+                    if self.font.is_none() {
+                        match Font::system() {
+                            Ok(f) => self.font = Some(f),
+                            Err(e) => return eprintln!("no font for the folder prompt: {e}"),
+                        }
+                    }
+                    v.open_prompt(&self.proxy);
+                    return v.window.request_redraw();
+                }
                 // By key position, so that it works in any keyboard layout.
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyQ) {
                     return el.exit();
                 }
                 match event.logical_key.as_ref() {
-                    Key::Named(NamedKey::Escape) => return el.exit(),
+                    // Not on repeat: a long press that closes the prompt must not quit as well.
+                    Key::Named(NamedKey::Escape) if !event.repeat => return el.exit(),
                     Key::Named(NamedKey::ArrowLeft) => v.viewer.step(-1, 0),
                     Key::Named(NamedKey::ArrowRight) => v.viewer.step(1, 0),
                     Key::Named(NamedKey::ArrowUp) => v.viewer.step(0, -1),
@@ -201,6 +248,59 @@ impl ApplicationHandler<Event> for App {
 }
 
 impl View {
+    fn replace(&mut self, photos: Vec<Photo>, start: Option<usize>) {
+        self.window.set_title(&title(photos.len()));
+        self.viewer.replace(photos, start);
+        self.close_prompt();
+    }
+
+    fn close_prompt(&mut self) {
+        self.prompt = None;
+        self.viewer.overlay = None;
+    }
+
+    /// Starts in the folder of the open photo, or of the first one.
+    fn open_prompt(&mut self, proxy: &EventLoopProxy<Event>) {
+        let photo = &self.viewer.photos[self.viewer.current().unwrap_or(0)].path;
+        let photo = std::path::absolute(photo).unwrap_or(photo.clone());
+        let proxy = proxy.clone();
+        let wake = Arc::new(move || {
+            let _ = proxy.send_event(Event::Wake);
+        });
+        self.prompt = Some(Prompt::new(photo.parent().unwrap_or(Path::new("/")), wake));
+        self.stale = true;
+    }
+
+    fn prompt_key(&mut self, event: &KeyEvent, ctrl: bool, proxy: &EventLoopProxy<Event>) {
+        let Some(p) = &mut self.prompt else { return };
+        self.stale = true;
+        match event.logical_key.as_ref() {
+            Key::Named(NamedKey::Escape) => self.close_prompt(),
+            Key::Named(NamedKey::ArrowUp) => p.step(false),
+            Key::Named(NamedKey::ArrowDown) => p.step(true),
+            Key::Named(NamedKey::ArrowLeft) => p.parent(),
+            Key::Named(NamedKey::ArrowRight | NamedKey::Tab) => p.inside(),
+            Key::Named(NamedKey::Backspace) => p.backspace(),
+            Key::Named(NamedKey::Enter) => {
+                if let Some(dir) = p.open() {
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        let photos = loader::scan(std::slice::from_ref(&dir)).0;
+                        let _ = proxy.send_event(Event::Folder(dir, photos));
+                    });
+                }
+            }
+            _ if ctrl => match event.physical_key {
+                PhysicalKey::Code(KeyCode::KeyW) => p.erase_part(),
+                PhysicalKey::Code(KeyCode::KeyU) => p.clear(),
+                _ => {}
+            },
+            // A long press on the colon that opened the prompt.
+            Key::Character(":" | "Ж") if event.repeat => {}
+            _ => p.insert(event.text.as_deref().unwrap_or_default()),
+        }
+    }
+
     fn configure(&self) {
         if let Some(s) = &self.surface {
             s.configure(&self.viewer.gpu.device, &self.config);
@@ -253,6 +353,10 @@ impl App {
         let now = Instant::now();
         // After idling, the first animation step is a normal one, not a jump.
         let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f64().min(0.05));
+        if let (true, Some(p), Some(font)) = (v.stale, &v.prompt, &self.font) {
+            v.viewer.set_overlay(p.panel(font, v.window.scale_factor(), v.config.width));
+        }
+        v.stale = false;
         let more = v.viewer.update(dt);
         v.viewer.render(&frame.texture.create_view(&Default::default()));
         v.window.pre_present_notify();
