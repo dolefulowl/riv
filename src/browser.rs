@@ -117,7 +117,9 @@ pub struct Browser {
     listed: bool,
     /// The folder to select once the list is there: the one we came up from.
     came_from: Option<String>,
-    note: &'static str,
+    pub note: &'static str,
+    /// The path is selected, ready to be copied. Any other input removes the selection.
+    pub marked: bool,
     /// The folder being read after Enter. Any further input cancels it.
     pub opening: Option<PathBuf>,
     found: Receiver<Found>,
@@ -227,6 +229,7 @@ impl Browser {
             listed: false,
             came_from: None,
             note: "",
+            marked: false,
             opening: None,
             found: channel().1,
             wake,
@@ -299,7 +302,13 @@ impl Browser {
     /// Any input makes the previous message and opening outdated.
     fn touch(&mut self) {
         self.note = "";
+        self.marked = false;
         self.opening = None;
+    }
+
+    pub fn mark(&mut self) {
+        self.touch();
+        self.marked = true;
     }
 
     pub fn insert(&mut self, s: &str) {
@@ -545,7 +554,10 @@ mod tests {
             b.paste(pasted(&format!("{p}/empty")));
             wait(&mut b);
             assert_eq!((names(&b), b.selected, b.filter.as_str()), (vec!["empty", "pics"], Some(0), ""));
+            b.mark();
+            assert!(b.marked);
             b.paste(Pasted::Missing);
+            assert!(!b.marked, "other input removes the selection");
             assert_eq!((b.note(), &b.dir), ("no such folder", &d));
         });
     }

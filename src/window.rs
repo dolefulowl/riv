@@ -6,6 +6,8 @@ use crate::browser::{self, Browser, Pasted, Place};
 use crate::text::Font;
 use crate::tiles::Tiles;
 use crate::viewer::Viewer;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -24,6 +26,18 @@ fn clipboard() -> Option<String> {
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     run("wl-paste", &["-n", "-t", "text"]).or_else(|| run("xclip", &["-o", "-selection", "clipboard"]))
+}
+
+/// Both tools stay in the background by themselves and keep the text for other programs.
+fn copy(text: &[u8]) -> bool {
+    use std::process::{Command, Stdio};
+    let run = |cmd: &str, args: &[&str]| {
+        let mut p = Command::new(cmd).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().ok()?;
+        // Closing the pipe tells the tool that this is all.
+        p.stdin.take()?.write_all(text).ok()?;
+        p.wait().ok()?.success().then_some(())
+    };
+    run("wl-copy", &["-t", "text/plain;charset=utf-8"]).or_else(|| run("xclip", &["-selection", "clipboard"])).is_some()
 }
 
 /// With the pauses between attempts this is about five seconds.
@@ -393,15 +407,22 @@ impl View {
             // Not on repeat: a long press must not run down the tree.
             Key::Named(NamedKey::Enter) if event.repeat => {}
             Key::Named(NamedKey::Enter) => self.open_folder(proxy),
-            _ if mods.control_key() => {
-                if event.physical_key == PhysicalKey::Code(KeyCode::KeyV) && !event.repeat {
+            _ if event.repeat && mods.control_key() => {}
+            // By key position, so that they work in any keyboard layout.
+            _ if mods.control_key() => match event.physical_key {
+                PhysicalKey::Code(KeyCode::KeyA) => p.mark(),
+                PhysicalKey::Code(KeyCode::KeyC) if p.marked => {
+                    p.note = if copy(p.dir.as_os_str().as_bytes()) { "copied" } else { "cannot copy" };
+                }
+                PhysicalKey::Code(KeyCode::KeyV) => {
                     let proxy = proxy.clone();
                     std::thread::spawn(move || {
                         let text = clipboard().unwrap_or_default();
                         let _ = proxy.send_event(Event::Pasted(browser::pasted(&text)));
                     });
                 }
-            }
+                _ => {}
+            },
             // A long press on the colon that opened the browser.
             Key::Character(":" | "Ж") if event.repeat => {}
             _ => p.insert(event.text.as_deref().unwrap_or_default()),

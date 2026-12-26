@@ -67,8 +67,11 @@ The other keys depend on what is on the screen:
 | Right `Shift`, `Backspace`, mouse back button | one level up |
 | Click on the path | go to that level |
 | Letters | show only the folders with them in the name |
-| `Ctrl+V` | go to a copied path (needs `wl-clipboard`, or `xclip` on X11) |
+| `Ctrl+A`, `Ctrl+C` | select and copy the path |
+| `Ctrl+V` | go to a copied path |
 | `Esc` | back to the photos |
+
+Copying and pasting need `wl-clipboard`, or `xclip` on X11.
 
 Subfolders and hidden files are skipped. Run `riv --help` for all options.
 

@@ -22,6 +22,8 @@ pub const ASPECT: f64 = 1.5;
 const BACK: Color = [18, 20, 24];
 const TEXT: Color = [226, 229, 236];
 const DIM: Color = [138, 145, 160];
+/// Behind the selected path.
+const MARK: Color = [50, 74, 116];
 /// The typed text, in the colour of the frame.
 const FOUND: Color = [130, 180, 255];
 
@@ -190,10 +192,14 @@ impl Tiles {
         }
         self.links.clear();
         let mut x = pad;
+        if p.marked {
+            let (end, edge) = ((pad + long(&path) - arrow).min(right - pad - filter), (size * 0.2).round());
+            c.fill((pad - edge) as i32, 0, (end - pad + 2.0 * edge) as i32, h as i32, MARK);
+        }
         let last = path.len() - 1;
         for (i, (name, dir)) in path.into_iter().enumerate() {
             let name = font.fit(size, &name, right - pad - filter - x, false);
-            c.text(font, size, (x, 0.0, h), &name, if i == last { TEXT } else { DIM });
+            c.text(font, size, (x, 0.0, h), &name, if i == last || p.marked { TEXT } else { DIM });
             let end = x + font.width(size, &name);
             self.links.push(((x - arrow / 2.0) as f64, (end + arrow / 2.0) as f64, dir));
             x = end;
@@ -392,6 +398,7 @@ mod tests {
             image::RgbImage::from_pixel(90, 60, image::Rgb(c)).save(d.join("p").join(f).join("1.png")).unwrap();
         }
         let mut p = Browser::new(crate::browser::Place::above(&d.join("p/a")), Arc::new(|| ()));
+        p.mark();
         let shot = shot(&mut p, &d, (1000, 700), 1.0);
         std::fs::remove_dir_all(d).unwrap();
         let Some((img, t)) = shot else { return };
@@ -404,6 +411,9 @@ mod tests {
         let (from, to, _) = t.links[t.links.len() - 2];
         assert_eq!(t.link(((from + to) / 2.0, t.layout.gap)), p.dir.parent().map(Path::to_path_buf));
         assert_eq!(t.link(t.layout.cover(0).center()), None);
+        let y = t.layout.gap as u32 / 2 + 2;
+        assert_eq!(img.get_pixel(t.layout.gap as u32 - 2, y).0[..3], MARK, "the selected path");
+        assert_eq!(img.get_pixel(990, y).0[..3], BACK);
         let empty = t.layout.cover(2).center();
         assert_eq!(t.hit(empty, 2), None);
         let r = t.layout.cover(0);
