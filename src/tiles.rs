@@ -73,11 +73,16 @@ struct Layout {
 impl Layout {
     fn new(screen: (f64, f64), scale: f64) -> Layout {
         let (gap, line, font) = ((20.0 * scale).round(), (30.0 * scale).round(), 19.0 * scale);
+        let with = |cols: usize| {
+            let w = ((screen.0 - gap) / cols as f64 - gap).floor().max(1.0);
+            let h = (w / ASPECT).round();
+            let rows = (((screen.1 - line - 2.0 * gap) / (h + line + gap)) as usize).max(1);
+            Layout { cols, rows, w, h, gap, line, font }
+        };
         let cols = (((screen.0 - gap) / (300.0 * scale + gap)) as usize).max(1);
-        let w = ((screen.0 - gap) / cols as f64 - gap).floor().max(1.0);
-        let h = (w / ASPECT).round();
-        let rows = (((screen.1 - line - 2.0 * gap) / (h + line + gap)) as usize).max(1);
-        Layout { cols, rows, w, h, gap, line, font }
+        // In a low window the tiles get smaller until a second row fits.
+        let smaller = (cols..).map(with).take_while(|l| l.w >= 140.0 * scale).find(|l| l.rows > 1);
+        smaller.unwrap_or_else(|| with(cols))
     }
 
     /// The cover of the k-th tile counting from the first visible one.
@@ -270,11 +275,12 @@ mod tests {
 
     #[test]
     fn tiles_fill_the_window() {
-        for (w, h, scale) in [(3840.0, 2160.0, 1.5), (1920.0, 1080.0, 1.0), (900.0, 1400.0, 1.5), (200.0, 100.0, 2.0)] {
+        for (w, h, scale) in [(3840.0, 2160.0, 1.5), (1920.0, 1080.0, 1.0), (900.0, 1400.0, 1.5), (1876.0, 1006.0, 1.5), (200.0, 100.0, 2.0)] {
             let l = Layout::new((w, h), scale);
             let r = l.cover(l.cols - 1);
             assert!(r.x + r.w <= w && r.x + r.w > w - l.gap - l.cols as f64 - 1.0, "{w}x{h}: {l:?}");
             let r = l.cover(l.cols * l.rows - 1);
+            assert!(l.rows > 1 || h < 200.0, "{w}x{h}: {l:?}");
             assert!(l.rows == 1 || r.y + r.h + l.line <= h - l.line - l.gap / 2.0, "{w}x{h}: {l:?}");
         }
     }
@@ -347,6 +353,7 @@ mod tests {
         std::fs::remove_dir_all(d).unwrap();
         let Some((img, t)) = shot else { return };
         assert_eq!(t.cols(), 3);
+        assert_eq!(t.layout.rows, 2);
         for (k, c) in [(0, red), (1, green)] {
             let (x, y) = t.layout.cover(k).center();
             assert_eq!(img.get_pixel(x as u32, y as u32).0[..3], c, "the cover of folder {k}");
