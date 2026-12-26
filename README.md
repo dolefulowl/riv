@@ -44,7 +44,7 @@ riv --open photo.jpg           # open a photo and browse its folder
 | Left button | move |
 | Double click | fit a photo to the screen, again to go back |
 | Right `Shift` | one step back: close view, whole photo, grid |
-| `:` | open another folder |
+| `:` | browse folders |
 | `Q` / `Esc` | quit |
 
 The other keys depend on what is on the screen:
@@ -56,17 +56,17 @@ The other keys depend on what is on the screen:
 | `Del` / `End` | | zoom in | zoom in / out |
 | `+` / `-` | number of columns | zoom in | zoom in / out |
 
-After `:` the folders are shown as tiles with covers. The number is how many photos a folder has.
+`:` shows the neighboring folders as tiles with covers. The number is how many photos a folder has.
 
-| Input after `:` | Action |
+| Input in the folders | Action |
 |---|---|
-| Text | type a path, filter the folders |
 | Arrows, wheel, click | choose a folder |
 | `Enter`, double click | open its photos, or look inside if it has none |
 | `Tab` | look inside |
-| Right `Shift`, `Shift+Tab` | one level up |
-| `Ctrl+W` / `Ctrl+U` | erase the last part / everything |
-| `Esc` | close the prompt |
+| Right `Shift`, `Backspace`, mouse back button | one level up |
+| Click on the path | go to that level |
+| Letters | show only the folders with them in the name |
+| `Esc` | back to the photos |
 
 Subfolders and hidden files are skipped. Run `riv --help` for all options.
 

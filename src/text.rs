@@ -1,4 +1,4 @@
-//! Text for the folder prompt, drawn on the CPU into a small picture.
+//! Text for the folder browser, drawn on the CPU into a small picture.
 
 use crate::loader::Mip;
 use ab_glyph::{Font as _, FontVec, PxScale, ScaleFont, point};

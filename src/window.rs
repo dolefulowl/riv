@@ -2,7 +2,7 @@
 
 use crate::gpu::Gpu;
 use crate::loader::{self, Photo};
-use crate::prompt::Prompt;
+use crate::browser::Browser;
 use crate::text::Font;
 use crate::tiles::Tiles;
 use crate::viewer::Viewer;
@@ -25,7 +25,7 @@ enum Event {
     Wake,
     /// Another photo was opened from the file manager.
     Open(Vec<Photo>, Option<usize>),
-    /// The folder chosen in the prompt has been read.
+    /// The folder chosen in the browser has been read.
     Folder(PathBuf, Vec<Photo>),
 }
 
@@ -51,8 +51,8 @@ struct View {
     failures: u32,
     config: wgpu::SurfaceConfiguration,
     viewer: Viewer,
-    prompt: Option<(Prompt, Tiles)>,
-    /// The prompt or the window has changed since the last frame.
+    browser: Option<(Browser, Tiles)>,
+    /// The browser or the window has changed since the last frame.
     stale: bool,
 }
 
@@ -66,9 +66,9 @@ struct App {
     mods: ModifiersState,
     /// Right Shift is down and nothing else has been pressed with it.
     lone_shift: bool,
-    /// Wheel movement in the folder prompt that is less than a row.
+    /// Wheel movement in the folder browser that is less than a row.
     scrolled: f64,
-    /// Loaded when the prompt is first opened.
+    /// Loaded when the browser is first opened.
     font: Option<Font>,
     last_click: Option<(Instant, (f64, f64))>,
 }
@@ -148,17 +148,17 @@ impl ApplicationHandler<Event> for App {
         }
         window.request_redraw();
         let surface = Some(surface);
-        self.view = Some(View { window, instance, surface, failures: 0, config, viewer, prompt: None, stale: false });
+        self.view = Some(View { window, instance, surface, failures: 0, config, viewer, browser: None, stale: false });
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, ev: Event) {
         if let Some(v) = &mut self.view {
             match ev {
-                Event::Wake => v.stale |= v.prompt.as_mut().is_some_and(|(p, _)| p.poll()),
+                Event::Wake => v.stale |= v.browser.as_mut().is_some_and(|(p, _)| p.poll()),
                 Event::Open(photos, start) => v.replace(photos, start),
                 Event::Folder(dir, photos) => {
-                    // The prompt may have been closed or moved on meanwhile.
-                    let Some((p, _)) = v.prompt.as_mut().filter(|(p, _)| p.opening.as_ref() == Some(&dir)) else {
+                    // The browser may have been closed or moved on meanwhile.
+                    let Some((p, _)) = v.browser.as_mut().filter(|(p, _)| p.opening.as_ref() == Some(&dir)) else {
                         return;
                     };
                     if photos.is_empty() {
@@ -186,7 +186,7 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::CursorMoved { position: p, .. } => {
                 let old = std::mem::replace(&mut self.cursor, (p.x, p.y));
                 v.viewer.cursor(p.x, p.y);
-                if !self.pressed || v.prompt.is_some() {
+                if !self.pressed || v.browser.is_some() {
                     return;
                 }
                 v.viewer.drag(p.x - old.0, p.y - old.1);
@@ -196,7 +196,7 @@ impl ApplicationHandler<Event> for App {
                     MouseScrollDelta::LineDelta(_, y) => y as f64,
                     MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
                 };
-                if let Some((p, t)) = &mut v.prompt {
+                if let Some((p, t)) = &mut v.browser {
                     // A touchpad sends many small steps: they add up to rows.
                     self.scrolled += steps;
                     let rows = self.scrolled.trunc();
@@ -210,6 +210,11 @@ impl ApplicationHandler<Event> for App {
                     v.viewer.wheel(steps);
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Back, .. } => {
+                let Some((p, _)) = &mut v.browser else { return };
+                p.parent();
+                v.stale = true;
+            }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.pressed = state == ElementState::Pressed;
                 if !self.pressed {
@@ -220,11 +225,22 @@ impl ApplicationHandler<Event> for App {
                     now - t < Duration::from_millis(350) && (p.0 - c.0).hypot(p.1 - c.1) < 8.0
                 });
                 self.last_click = if double { None } else { Some((now, c)) };
-                if let Some((p, t)) = &mut v.prompt {
-                    let Some(k) = t.hit(c, p.len()) else { return };
-                    p.select(k);
+                if let Some((p, t)) = &mut v.browser {
+                    if let Some(dir) = t.link(c) {
+                        // The next click there is a separate one, not a double click on what appears.
+                        self.last_click = None;
+                        p.go(dir);
+                        v.stale = true;
+                        return v.window.request_redraw();
+                    }
+                    // The first click may have scrolled the tiles, so the second one opens what it has chosen.
                     if double {
                         v.open_folder(&self.proxy);
+                    } else if let Some(k) = t.hit(c, p.len()) {
+                        p.select(k);
+                    } else {
+                        self.last_click = None;
+                        return;
                     }
                     v.stale = true;
                     return v.window.request_redraw();
@@ -250,7 +266,7 @@ impl ApplicationHandler<Event> for App {
                 if !std::mem::take(&mut self.lone_shift) {
                     return;
                 }
-                if let Some((p, _)) = &mut v.prompt {
+                if let Some((p, _)) = &mut v.browser {
                     p.parent();
                     v.stale = true;
                 } else {
@@ -262,8 +278,8 @@ impl ApplicationHandler<Event> for App {
                     self.lone_shift = event.physical_key == PhysicalKey::Code(KeyCode::ShiftRight)
                         && (self.mods - ModifiersState::SHIFT).is_empty();
                 }
-                if v.prompt.is_some() {
-                    v.prompt_key(&event, self.mods, &self.proxy);
+                if v.browser.is_some() {
+                    v.browser_key(&event, self.mods, &self.proxy);
                     return v.window.request_redraw();
                 }
                 // The position too: in the Russian layout this key gives a letter.
@@ -272,10 +288,10 @@ impl ApplicationHandler<Event> for App {
                     if self.font.is_none() {
                         match Font::system() {
                             Ok(f) => self.font = Some(f),
-                            Err(e) => return eprintln!("no font for the folder prompt: {e}"),
+                            Err(e) => return eprintln!("no font for the folder names: {e}"),
                         }
                     }
-                    v.open_prompt(&self.proxy);
+                    v.open_browser(&self.proxy);
                     return v.window.request_redraw();
                 }
                 // By key position, so that it works in any keyboard layout.
@@ -283,7 +299,7 @@ impl ApplicationHandler<Event> for App {
                     return el.exit();
                 }
                 match event.logical_key.as_ref() {
-                    // Not on repeat: a long press that closes the prompt must not quit as well.
+                    // Not on repeat: a long press that closes the browser must not quit as well.
                     Key::Named(NamedKey::Escape) if !event.repeat => return el.exit(),
                     // Not on repeat: Enter may still be down after opening a folder.
                     Key::Named(NamedKey::Enter) if !event.repeat => v.viewer.open(),
@@ -311,11 +327,11 @@ impl View {
     fn replace(&mut self, photos: Vec<Photo>, start: Option<usize>) {
         self.window.set_title(&title(photos.len()));
         self.viewer.replace(photos, start);
-        self.close_prompt();
+        self.close_browser();
     }
 
-    fn close_prompt(&mut self) {
-        self.prompt = None;
+    fn close_browser(&mut self) {
+        self.browser = None;
     }
 
     fn size(&self) -> (f64, f64) {
@@ -324,7 +340,7 @@ impl View {
 
     /// Reads the chosen folder in the background.
     fn open_folder(&mut self, proxy: &EventLoopProxy<Event>) {
-        let Some(dir) = self.prompt.as_mut().and_then(|(p, _)| p.open()) else { return };
+        let Some(dir) = self.browser.as_mut().and_then(|(p, _)| p.open()) else { return };
         let proxy = proxy.clone();
         std::thread::spawn(move || {
             let photos = loader::scan(std::slice::from_ref(&dir)).0;
@@ -332,8 +348,8 @@ impl View {
         });
     }
 
-    /// Starts in the folder of the open photo, or of the first one.
-    fn open_prompt(&mut self, proxy: &EventLoopProxy<Event>) {
+    /// Starts at the folder of the open photo, or of the first one.
+    fn open_browser(&mut self, proxy: &EventLoopProxy<Event>) {
         let photo = &self.viewer.photos[self.viewer.current().unwrap_or(0)].path;
         let photo = std::path::absolute(photo).unwrap_or(photo.clone());
         let proxy = proxy.clone();
@@ -341,15 +357,15 @@ impl View {
             let _ = proxy.send_event(Event::Wake);
         });
         let tiles = Tiles::new(&self.viewer.cache, self.size(), self.window.scale_factor(), wake.clone());
-        self.prompt = Some((Prompt::new(photo.parent().unwrap_or(Path::new("/")), wake), tiles));
+        self.browser = Some((Browser::new(photo.parent().unwrap_or(Path::new("/")), wake), tiles));
         self.stale = true;
     }
 
-    fn prompt_key(&mut self, event: &KeyEvent, mods: ModifiersState, proxy: &EventLoopProxy<Event>) {
-        let Some((p, t)) = &mut self.prompt else { return };
+    fn browser_key(&mut self, event: &KeyEvent, mods: ModifiersState, proxy: &EventLoopProxy<Event>) {
+        let Some((p, t)) = &mut self.browser else { return };
         self.stale = true;
         match event.logical_key.as_ref() {
-            Key::Named(NamedKey::Escape) => self.close_prompt(),
+            Key::Named(NamedKey::Escape) => self.close_browser(),
             Key::Named(NamedKey::ArrowUp) => p.step(0, -1, t.cols()),
             Key::Named(NamedKey::ArrowDown) => p.step(0, 1, t.cols()),
             Key::Named(NamedKey::ArrowLeft) => p.step(-1, 0, t.cols()),
@@ -360,12 +376,8 @@ impl View {
             // Not on repeat: a long press must not run down the tree.
             Key::Named(NamedKey::Enter) if event.repeat => {}
             Key::Named(NamedKey::Enter) => self.open_folder(proxy),
-            _ if mods.control_key() => match event.physical_key {
-                PhysicalKey::Code(KeyCode::KeyW) => p.erase_part(),
-                PhysicalKey::Code(KeyCode::KeyU) => p.clear(),
-                _ => {}
-            },
-            // A long press on the colon that opened the prompt.
+            _ if mods.control_key() => {}
+            // A long press on the colon that opened the browser.
             Key::Character(":" | "Ж") if event.repeat => {}
             _ => p.insert(event.text.as_deref().unwrap_or_default()),
         }
@@ -424,8 +436,8 @@ impl App {
         // After idling, the first animation step is a normal one, not a jump.
         let dt = self.last_frame.map_or(1.0 / 60.0, |t| (now - t).as_secs_f64().min(0.05));
         let (view, size) = (frame.texture.create_view(&Default::default()), v.size());
-        let more = if let (Some((p, t)), Some(font)) = (&mut v.prompt, &self.font) {
-            // The photos wait behind the prompt, so all the threads and the disk are for the covers.
+        let more = if let (Some((p, t)), Some(font)) = (&mut v.browser, &self.font) {
+            // The photos wait behind the browser, so all the threads and the disk are for the covers.
             if std::mem::take(&mut v.stale) {
                 t.update(size, v.window.scale_factor());
             }

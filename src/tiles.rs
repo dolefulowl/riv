@@ -1,18 +1,15 @@
-//! Folders as tiles with covers: how the ":" prompt looks. What it does is in prompt.rs.
+//! Folders as tiles with covers under the path: how browser.rs looks.
 
 use crate::gpu::{Gpu, Paint, Texture};
 use crate::layout::Rect;
 use crate::loader::{Mip, cover};
-use crate::prompt::Prompt;
+use crate::browser::Browser;
 use crate::text::{Canvas, Color, Font};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
-/// The list goes down rather than sideways: more rows than columns.
-const COLS: usize = 3;
-const ROWS: usize = 4;
 const THREADS: usize = 4;
 /// How many covers go to the GPU per frame, to avoid a stutter.
 const UPLOADS: usize = 8;
@@ -25,6 +22,8 @@ pub const ASPECT: f64 = 1.5;
 const BACK: Color = [18, 20, 24];
 const TEXT: Color = [226, 229, 236];
 const DIM: Color = [138, 145, 160];
+/// The typed text, in the colour of the frame.
+const FOUND: Color = [130, 180, 255];
 
 #[derive(Default)]
 struct Queue {
@@ -64,12 +63,13 @@ fn worker(shared: Shared, cache: PathBuf, tx: Sender<(PathBuf, Option<Vec<Mip>>)
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 struct Layout {
     cols: usize,
+    /// Rows that fit completely. One more may peek out from below: there is something to scroll to.
     rows: usize,
     /// Size of a cover, the margin around it, the height of a line of text and its font.
     w: f64,
     h: f64,
-    /// Where the first column starts: the tiles are in the middle of the window.
-    left: f64,
+    /// Where the tiles start, below the path.
+    top: f64,
     gap: f64,
     line: f64,
     font: f64,
@@ -78,24 +78,20 @@ struct Layout {
 impl Layout {
     fn new(screen: (f64, f64), scale: f64) -> Layout {
         let (gap, line, font) = ((20.0 * scale).round(), (30.0 * scale).round(), 19.0 * scale);
-        let least = 140.0 * scale;
-        let cols = (((screen.0 - gap) / (least + gap)) as usize).clamp(1, COLS);
-        let height = screen.1 - line - 2.0 * gap;
-        // As large as the rows allow, but not too small to see, and never wider than the window.
-        let by_rows = (height / ROWS as f64 - line - gap) * ASPECT;
-        let w = by_rows.max(least).min((screen.0 - gap) / cols as f64 - gap).floor().max(1.0);
-        let h = (w / ASPECT).floor().max(1.0);
-        let rows = ((height / (h + line + gap)) as usize).max(1);
-        let left = ((screen.0 - cols as f64 * (w + gap) + gap) / 2.0).round();
-        Layout { cols, rows, w, h, left, gap, line, font }
+        let cols = (((screen.0 - gap) / (260.0 * scale + gap)) as usize).max(1);
+        let w = ((screen.0 - gap) / cols as f64 - gap).floor().max(1.0);
+        let h = (w / ASPECT).round();
+        let top = line + 1.5 * gap;
+        let rows = (((screen.1 - top) / (h + line + gap)) as usize).max(1);
+        Layout { cols, rows, w, h, top, gap, line, font }
     }
 
     /// The cover of the k-th tile counting from the first visible one.
     fn cover(&self, k: usize) -> Rect {
         let (col, row) = ((k % self.cols) as f64, (k / self.cols) as f64);
         Rect {
-            x: self.left + col * (self.w + self.gap),
-            y: self.gap + row * (self.h + self.line + self.gap),
+            x: self.gap + col * (self.w + self.gap),
+            y: self.top + row * (self.h + self.line + self.gap),
             w: self.w,
             h: self.h,
         }
@@ -108,7 +104,9 @@ pub struct Tiles {
     /// None: the photo cannot be read.
     covers: HashMap<PathBuf, Option<Texture>>,
     labels: HashMap<(String, Option<usize>), Texture>,
-    input: Option<Texture>,
+    header: Option<Texture>,
+    /// The parts of the path on the screen: from, to, where they lead.
+    links: Vec<(f64, f64, PathBuf)>,
     layout: Layout,
     /// The first visible row.
     top: usize,
@@ -136,7 +134,7 @@ impl Tiles {
             std::thread::spawn(move || worker(shared, cache, tx, wake));
         }
         let layout = Layout::new(screen, scale);
-        Tiles { shared, done, covers: HashMap::new(), labels: HashMap::new(), input: None, layout, top: 0 }
+        Tiles { shared, done, covers: HashMap::new(), labels: HashMap::new(), header: None, links: Vec::new(), layout, top: 0 }
     }
 
     pub fn cols(&self) -> usize {
@@ -145,7 +143,7 @@ impl Tiles {
 
     /// The input or the window has changed.
     pub fn update(&mut self, screen: (f64, f64), scale: f64) {
-        self.input = None;
+        self.header = None;
         let new = Layout::new(screen, scale);
         if new != self.layout {
             self.layout = new;
@@ -156,13 +154,60 @@ impl Tiles {
     /// The folder at a point of the screen.
     pub fn hit(&self, (x, y): (f64, f64), folders: usize) -> Option<usize> {
         let l = &self.layout;
-        (0..l.cols * l.rows)
+        (0..l.cols * (l.rows + 1))
             .find(|&k| {
                 let r = l.cover(k);
                 x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h + l.line
             })
             .map(|k| k + self.top * l.cols)
             .filter(|&k| k < folders)
+    }
+
+    /// The part of the path at a point of the screen.
+    pub fn link(&self, (x, y): (f64, f64)) -> Option<PathBuf> {
+        if y >= self.layout.top - self.layout.gap / 2.0 {
+            return None;
+        }
+        self.links.iter().find(|(a, b, _)| x >= *a && x < *b).map(|(_, _, dir)| dir.clone())
+    }
+
+    /// The path, the filter and the message.
+    fn draw_header(&mut self, width: f64, font: &Font, p: &Browser) -> Mip {
+        let l = self.layout;
+        let (w, h, pad, size) = (width as f32, l.line as f32, l.gap as f32, l.font as f32);
+        let mut c = Canvas::new(w as u32, h as u32, BACK, 255);
+        let right = w - pad - font.width(size, p.note());
+        c.text(font, size, (right, 0.0, h), p.note(), DIM);
+
+        const ARROW: &str = "  ›  ";
+        let arrow = font.width(size, ARROW);
+        let filter = if p.filter.is_empty() { 0.0 } else { arrow + font.width(size, &p.filter) + size };
+        let mut path = p.path();
+        // The nearest folders matter more than the beginning of a long path.
+        let long = |path: &[(String, PathBuf)]| path.iter().map(|(n, _)| font.width(size, n) + arrow).sum::<f32>();
+        while path.len() > 1 && pad + long(&path) + filter > right - pad {
+            path.remove(0);
+        }
+        self.links.clear();
+        let mut x = pad;
+        let last = path.len() - 1;
+        for (i, (name, dir)) in path.into_iter().enumerate() {
+            let name = font.fit(size, &name, right - pad - filter - x, false);
+            c.text(font, size, (x, 0.0, h), &name, if i == last { TEXT } else { DIM });
+            let end = x + font.width(size, &name);
+            self.links.push(((x - arrow / 2.0) as f64, (end + arrow / 2.0) as f64, dir));
+            x = end;
+            if i < last || filter > 0.0 {
+                c.text(font, size, (x, 0.0, h), ARROW, DIM);
+                x += arrow;
+            }
+        }
+        if filter > 0.0 {
+            c.text(font, size, (x, 0.0, h), &p.filter, FOUND);
+            x += font.width(size, &p.filter) + size * 0.06;
+            c.fill(x as i32, (h * 0.18) as i32, (size * 0.1).round() as i32, (h * 0.64) as i32, FOUND);
+        }
+        c.finish()
     }
 
     /// true: there are more finished covers to show.
@@ -192,7 +237,7 @@ impl Tiles {
         view: &wgpu::TextureView,
         screen: (f64, f64),
         font: &Font,
-        p: &Prompt,
+        p: &Browser,
     ) -> bool {
         let more = self.receive(gpu);
         let l = self.layout;
@@ -200,7 +245,7 @@ impl Tiles {
         let last = p.len().div_ceil(l.cols).saturating_sub(l.rows);
         self.top = self.top.clamp((row + 1).saturating_sub(l.rows), row).min(last);
         let first = self.top * l.cols;
-        let visible: Vec<_> = (first..p.len().min(first + l.cols * l.rows)).map(|k| p.folder(k)).collect();
+        let visible: Vec<_> = (first..p.len().min(first + l.cols * (l.rows + 1))).map(|k| p.folder(k)).collect();
 
         let size = l.font as f32;
         for f in &visible {
@@ -216,19 +261,10 @@ impl Tiles {
                 texture(gpu, vec![c.finish()])
             });
         }
-        let input = self.input.get_or_insert_with(|| {
-            let (w, h, pad) = (screen.0 as f32, l.line as f32, l.gap as f32);
-            let mut c = Canvas::new(w as u32, h as u32, BACK, 255);
-            let right = w - pad - font.width(size, p.note());
-            c.text(font, size, (right, 0.0, h), p.note(), DIM);
-            c.text(font, size, (pad, 0.0, h), ":", DIM);
-            let left = pad + font.width(size, ":");
-            let text = font.fit(size, &p.input, right - pad - left, true);
-            c.text(font, size, (left, 0.0, h), &text, TEXT);
-            let caret = left + font.width(size, &text) + size * 0.06;
-            c.fill(caret as i32, (h * 0.18) as i32, (size * 0.1).round() as i32, (h * 0.64) as i32, TEXT);
-            texture(gpu, vec![c.finish()])
-        });
+        if self.header.is_none() {
+            let m = self.draw_header(screen.0, font, p);
+            self.header = Some(texture(gpu, vec![m]));
+        }
 
         let mut items: Vec<(Rect, f32, Paint)> = Vec::new();
         // The thickness of the frame; labels start below it.
@@ -251,8 +287,9 @@ impl Tiles {
             let label = &self.labels[&(f.name.clone(), f.photos)];
             items.push((Rect { y: r.y + r.h + t, h: l.line, ..r }, 1.0, Paint::Photo(label)));
         }
-        let y = screen.1 - l.line - (l.gap / 2.0).round();
-        items.push((Rect { x: 0.0, y, w: screen.0, h: l.line }, 1.0, Paint::Photo(input)));
+        if let Some(t) = &self.header {
+            items.push((Rect { x: 0.0, y: (l.gap / 2.0).round(), w: screen.0, h: l.line }, 1.0, Paint::Photo(t)));
+        }
         gpu.draw(view, screen, &items);
         drop(items);
 
@@ -279,22 +316,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tiles_go_down_more_than_sideways() {
-        for (w, h, scale) in [(3840.0, 2160.0, 1.5), (1920.0, 1080.0, 1.0), (900.0, 1400.0, 1.5), (1876.0, 1006.0, 1.5)] {
+    fn tiles_fill_the_width_and_go_down() {
+        for (w, h, scale, cols) in
+            [(3840.0, 2160.0, 1.5, 9), (1876.0, 1006.0, 1.5, 4), (900.0, 1400.0, 1.5, 2), (200.0, 100.0, 2.0, 1)]
+        {
             let l = Layout::new((w, h), scale);
-            assert!(l.cols == COLS && l.rows >= ROWS, "{w}x{h}: {l:?}");
-        }
-        for (w, h, scale) in [(1876.0, 1006.0, 1.5), (900.0, 500.0, 1.5), (400.0, 900.0, 1.5), (100.0, 100.0, 2.0)] {
-            let l = Layout::new((w, h), scale);
-            let (a, b) = (l.cover(0), l.cover(l.cols - 1));
-            assert!(a.x >= 0.0 && (a.x - (w - b.x - b.w)).abs() <= 1.0, "not in the middle of {w}x{h}: {l:?}");
-            let r = l.cover(l.cols * l.rows - 1);
-            assert!(l.rows == 1 || r.y + r.h + l.line <= h - l.line - l.gap / 2.0, "{w}x{h}: {l:?}");
+            assert_eq!(l.cols, cols, "{w}x{h}: {l:?}");
+            let r = l.cover(cols - 1);
+            assert!(r.x + r.w <= w && r.x + r.w > w - l.gap - cols as f64 - 1.0, "{w}x{h}: {l:?}");
+            let r = l.cover(cols * l.rows - 1);
+            assert!(l.rows == 1 || r.y + r.h + l.line <= h, "{w}x{h}: {l:?}");
         }
     }
 
-    /// Draws the prompt into memory once all the covers are there. None if the machine has no GPU.
-    fn shot(p: &mut Prompt, cache: &Path, (w, h): (u32, u32), scale: f64) -> Option<(image::RgbaImage, Tiles)> {
+    /// Draws the browser into memory once all the covers are there. None if the machine has no GPU.
+    fn shot(p: &mut Browser, cache: &Path, (w, h): (u32, u32), scale: f64) -> Option<(image::RgbaImage, Tiles)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let mut gpu = Gpu::new(&adapter, wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -355,18 +391,19 @@ mod tests {
             std::fs::create_dir_all(d.join("p").join(f)).unwrap();
             image::RgbImage::from_pixel(90, 60, image::Rgb(c)).save(d.join("p").join(f).join("1.png")).unwrap();
         }
-        let mut p = Prompt::new(&d.join("p"), Arc::new(|| ()));
-        p.step(1, 0, 1);
+        let mut p = Browser::new(&d.join("p/a"), Arc::new(|| ()));
         let shot = shot(&mut p, &d, (1000, 700), 1.0);
         std::fs::remove_dir_all(d).unwrap();
         let Some((img, t)) = shot else { return };
         assert_eq!(t.cols(), 3);
-        assert_eq!(t.layout.rows, 4);
         for (k, c) in [(0, red), (1, green)] {
             let (x, y) = t.layout.cover(k).center();
             assert_eq!(img.get_pixel(x as u32, y as u32).0[..3], c, "the cover of folder {k}");
             assert_eq!(t.hit((x, y), 2), Some(k));
         }
+        let (from, to, _) = t.links[t.links.len() - 2];
+        assert_eq!(t.link(((from + to) / 2.0, t.layout.gap)), p.dir.parent().map(Path::to_path_buf));
+        assert_eq!(t.link(t.layout.cover(0).center()), None);
         let empty = t.layout.cover(2).center();
         assert_eq!(t.hit(empty, 2), None);
         let r = t.layout.cover(0);

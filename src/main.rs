@@ -1,8 +1,8 @@
 mod bench;
+mod browser;
 mod gpu;
 mod layout;
 mod loader;
-mod prompt;
 mod single;
 mod text;
 mod tiles;
@@ -19,11 +19,10 @@ Wheel: zoom to the cursor, left button: move, double click: fit a photo to the s
 arrows: choose a photo in the grid, Enter: open it, right Shift: one step back,
 arrows with an open photo: its neighbors, after zooming in: move over the photo,
 Del/End or +/-: zoom an open photo in and out, +/- in the grid: number of columns,
-: (colon): open another folder, q or Esc: quit.
+: (colon): browse folders, q or Esc: quit.
 
-After the colon: type a path to filter the folders, arrows: choose a folder,
-Enter: open its photos, Tab: look inside it, right Shift: one level up,
-Ctrl+W: erase a part, Ctrl+U: erase all, Esc: close.
+Folders: arrows: choose, Enter: open the photos, Tab: look inside, right Shift: one level up,
+letters: show only the folders with them in the name, Esc: close.
 
   --open <photo>    open a photo and browse its folder; all such launches share one window
   --cache <folder>  where to keep thumbnails (default: ~/.cache/riv)

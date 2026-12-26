@@ -152,10 +152,9 @@ pub fn run(photos: Vec<Photo>, cache: PathBuf, threads: usize, out: &Path) {
     b.report("first opening");
     b.shot(&out.join("1-grid.png"));
 
-    // The folder prompt one level above the photos, at a common scale of a 4K monitor.
+    // The folder browser one level above the photos, at a common scale of a 4K monitor.
     let dir = std::path::absolute(&b.v.photos[0].path).unwrap();
-    let mut p = crate::prompt::Prompt::new(dir.parent().unwrap(), Arc::new(|| ()));
-    p.parent();
+    let mut p = crate::browser::Browser::new(dir.parent().unwrap(), Arc::new(|| ()));
     let font = crate::text::Font::system().expect("no font");
     let size = (W as f64, H as f64);
     let mut tiles = crate::tiles::Tiles::new(&b.v.cache, size, 1.5, Arc::new(|| ()));
@@ -174,8 +173,8 @@ pub fn run(photos: Vec<Photo>, cache: PathBuf, threads: usize, out: &Path) {
         assert!(t.elapsed().as_secs() < 30, "the covers are not ready after 30 s");
         std::thread::sleep(Duration::from_millis(16));
     }
-    println!("folder prompt: worst frame {worst:.1} ms");
-    b.shot(&out.join("6-prompt.png"));
+    println!("folder browser: worst frame {worst:.1} ms");
+    b.shot(&out.join("6-browser.png"));
     drop((tiles, p));
 
     // Wheel zoom into the first photo and back while full quality is loading.
