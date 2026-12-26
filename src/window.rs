@@ -17,7 +17,7 @@ use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Window
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Window, WindowId};
+use winit::window::{UserAttentionType, Window, WindowId};
 
 /// The text from the clipboard. winit does not give access to it, the usual tools do.
 fn clipboard() -> Option<String> {
@@ -61,7 +61,7 @@ struct Start {
     browse: Option<Place>,
     cache: PathBuf,
     threads: usize,
-    /// Own window class, so that Hyprland rules can tell a file manager click from a normal launch.
+    /// Own window class, so that window rules can tell a file manager click from a normal launch.
     class: &'static str,
 }
 
@@ -191,7 +191,13 @@ impl ApplicationHandler<Event> for App {
         if let Some(v) = &mut self.view {
             match ev {
                 Event::Wake => v.stale |= v.browser.as_mut().is_some_and(|(p, _)| p.poll()),
-                Event::Open(photos, start) => v.replace(photos, start),
+                Event::Open(photos, start) => {
+                    v.replace(photos, start);
+                    // Someone has just clicked the photo, so the keys should work here.
+                    // X11 has the first call, Wayland only the second: the compositor decides what to do.
+                    v.window.focus_window();
+                    v.window.request_user_attention(Some(UserAttentionType::Informational));
+                }
                 Event::Pasted(text, meaning) => {
                     let Some((p, _)) = &mut v.browser else { return };
                     p.paste(&text, meaning);
