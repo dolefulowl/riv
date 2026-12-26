@@ -251,7 +251,7 @@ impl ApplicationHandler<Event> for App {
                     // Not on repeat: a long press that closes the prompt must not quit as well.
                     Key::Named(NamedKey::Escape) if !event.repeat => return el.exit(),
                     // Not on repeat: Enter may still be down after opening a folder.
-                    Key::Named(NamedKey::Enter) if !event.repeat => v.viewer.actual_size(),
+                    Key::Named(NamedKey::Enter) if !event.repeat => v.viewer.open(),
                     Key::Named(NamedKey::ArrowLeft) => v.viewer.step(-1, 0),
                     Key::Named(NamedKey::ArrowRight) => v.viewer.step(1, 0),
                     Key::Named(NamedKey::ArrowUp) => v.viewer.step(0, -1),

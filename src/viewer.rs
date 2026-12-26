@@ -46,8 +46,6 @@ pub struct Viewer {
     pub target: Camera,
     /// The view before the double click, to return to.
     before_focus: Option<Camera>,
-    /// The photo that filled the screen before the 1:1 view, to return to.
-    before_actual: Option<usize>,
     /// The open photo and the view it was opened in.
     focused: Option<(usize, Camera)>,
     /// The last arrow step as an index difference: photos further that way are prepared first.
@@ -99,7 +97,6 @@ impl Viewer {
             cam: zero,
             target: zero,
             before_focus: None,
-            before_actual: None,
             focused: None,
             heading: 1,
             ribbon: 0.0,
@@ -157,7 +154,6 @@ impl Viewer {
         self.target = self.home(0.0);
         self.cam = self.target;
         self.before_focus = None;
-        self.before_actual = None;
         self.focused = None;
         self.heading = 1;
         self.ribbon = 0.0;
@@ -219,7 +215,6 @@ impl Viewer {
         let upp = (self.target.upp * 1.25f64.powf(-steps)).clamp(min, max.max(min));
         self.target.zoom_at(self.cursor, self.screen, upp);
         self.before_focus = None;
-        self.before_actual = None;
         self.moved();
         if steps < 0.0 {
             // When zooming out, the grid returns to the center instead of staying at the side.
@@ -249,7 +244,6 @@ impl Viewer {
     }
 
     pub fn double_click(&mut self) {
-        self.before_actual = None;
         if let Some(mut c) = self.before_focus.take() {
             // After arrow keys the photo may be outside the old view: move the view to it.
             if let Some(i) = self.current() {
@@ -271,36 +265,28 @@ impl Viewer {
         self.dirty = true;
     }
 
-    /// Shows the middle of a photo at 1:1, one photo pixel per screen pixel:
-    /// the open photo, or the one nearest to the screen center. The cursor does not matter.
-    pub fn actual_size(&mut self) {
-        let Some(i) = self.current() else { return };
-        let r = self.grid.rects[i];
-        let upp = r.w / self.photos[i].size.0 as f64;
-        if (self.target.upp / upp - 1.0).abs() < 1e-9 {
+    /// Fits the photo nearest to the screen center to the screen. The cursor does not matter.
+    pub fn open(&mut self) {
+        if self.is_focused() {
             return;
         }
+        let Some(i) = self.current() else { return };
         self.before_focus.get_or_insert(self.target);
-        self.before_actual = self.is_focused().then_some(i);
-        let (x, y) = r.center();
-        self.target = Camera { x, y, upp };
+        self.focus(i);
         self.dirty = true;
     }
 
-    /// One step back: from 1:1 to the photo that filled the screen, from a photo to the grid.
+    /// From an open photo back to the grid.
     pub fn back(&mut self) {
-        if let Some(i) = self.before_actual {
-            self.focus(i);
-        } else if self.before_focus.is_some() {
-            self.double_click();
-        } else {
-            // After the wheel there is no view to return to.
-            let home = self.home(self.target.y);
-            if self.target.upp < home.upp * 0.999 {
-                self.target = home;
-            }
+        if self.before_focus.is_some() {
+            return self.double_click();
         }
-        self.dirty = true;
+        // After the wheel there is no view to return to.
+        let home = self.home(self.target.y);
+        if self.target.upp < home.upp * 0.999 {
+            self.target = home;
+            self.dirty = true;
+        }
     }
 
     /// The photo nearest to the screen center.
@@ -355,7 +341,6 @@ impl Viewer {
             c.x = c.x.min(r.x + r.w + GAP - half);
         }
         self.target = c;
-        self.before_actual = None;
         self.focused = Some((i, c));
     }
 
@@ -422,7 +407,6 @@ impl Viewer {
         self.target = self.home(near.map_or(0.0, |i| self.grid.rects[i].center().1));
         self.cam = self.target;
         self.before_focus = None;
-        self.before_actual = None;
         self.focused = None;
         self.heading = 1;
         self.ribbon = 0.0;
@@ -870,52 +854,38 @@ mod tests {
     }
 
     #[test]
-    fn actual_size_and_back() {
-        let Some((mut v, d)) = viewer_of("actual", 4000, 3000) else { return };
+    fn a_photo_opens_from_the_keyboard_and_closes() {
+        let Some((mut v, d)) = viewer_of("open", 4000, 3000) else { return };
         std::fs::remove_dir_all(d).unwrap();
         let grid = v.target;
+        let same_zoom = |v: &Viewer| (v.target.upp / grid.upp - 1.0).abs() < 1e-9;
         v.back();
         assert_eq!(v.target, grid, "nowhere to go back from the grid");
 
-        // From the grid: the middle of the photo nearest to the center, wherever the cursor is.
-        let at = |v: &Viewer, i: usize| v.target.to_screen(&v.grid.rects[i], v.screen);
-        let centered = |v: &Viewer, i: usize| {
-            let (r, s) = (at(v, i), v.screen);
-            assert!((r.w - 4000.0).abs() < 1e-6 && (r.h - 3000.0).abs() < 1e-6);
-            assert!((r.center().0 - s.0 / 2.0).abs() < 1e-6 && (r.center().1 - s.1 / 2.0).abs() < 1e-6);
-        };
+        // The photo nearest to the center fits the screen, wherever the cursor is.
         let near = v.nearest().unwrap();
         v.cursor(0.0, 0.0);
-        v.actual_size();
-        centered(&v, near);
-        let full = v.target;
-        v.actual_size();
-        assert_eq!(v.target, full, "a second press changes nothing");
+        v.open();
+        let r = v.target.to_screen(&v.grid.rects[near], v.screen);
+        assert!((r.h - v.screen.1).abs() < 1e-6 && r.w <= v.screen.0);
+        assert!((r.center().0 - v.screen.0 / 2.0).abs() < 1e-6 && r.y.abs() < 1e-6);
+        let open = v.target;
+        v.open();
+        assert_eq!(v.target, open, "a second press changes nothing");
+        v.back();
+        assert!(same_zoom(&v));
+
+        // Arrows and dragging keep the way back.
+        v.open();
+        v.step(1, 0);
         v.drag(-50.0, 20.0);
         v.back();
-        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
-
-        // From an open photo: back to it, then to the grid.
-        v.show(7);
-        let open = v.target;
-        v.actual_size();
-        centered(&v, 7);
-        v.back();
-        assert_eq!(v.target, open);
-        v.back();
-        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
-
-        // After the arrows the old photo is forgotten.
-        v.show(7);
-        v.actual_size();
-        v.step(1, 0);
-        v.back();
-        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
+        assert!(same_zoom(&v));
 
         // After the wheel there is no remembered view, but there is still a way out.
         v.wheel(3.0);
         v.back();
-        assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
+        assert!(same_zoom(&v));
     }
 
     #[test]
