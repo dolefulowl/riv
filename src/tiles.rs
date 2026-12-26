@@ -181,6 +181,26 @@ impl Tiles {
         let right = w - pad - font.width(size, p.note());
         c.text(font, size, (right, 0.0, h), p.note(), DIM);
 
+        let caret = |c: &mut Canvas, x: f32, color| {
+            let x = (x + size * 0.06) as i32;
+            c.fill(x, (h * 0.18) as i32, (size * 0.1).round() as i32, (h * 0.64) as i32, color);
+        };
+        let edge = (size * 0.2).round();
+        self.links.clear();
+        if let Some(text) = &p.edit {
+            let text = font.fit(size, text, right - 2.0 * pad, true);
+            let end = pad + font.width(size, &text);
+            if p.marked {
+                c.fill((pad - edge) as i32, 0, (end - pad + 2.0 * edge) as i32, h as i32, MARK);
+            }
+            c.text(font, size, (pad, 0.0, h), &text, TEXT);
+            caret(&mut c, end, FOUND);
+            if text.is_empty() {
+                c.text(font, size, (pad + size * 0.4, 0.0, h), "path to a folder", DIM);
+            }
+            return c.finish();
+        }
+
         const ARROW: &str = "  ›  ";
         let arrow = font.width(size, ARROW);
         let filter = if p.filter.is_empty() { 0.0 } else { arrow + font.width(size, &p.filter) + size };
@@ -190,10 +210,9 @@ impl Tiles {
         while path.len() > 1 && pad + long(&path) + filter > right - pad {
             path.remove(0);
         }
-        self.links.clear();
         let mut x = pad;
         if p.marked {
-            let (end, edge) = ((pad + long(&path) - arrow).min(right - pad - filter), (size * 0.2).round());
+            let end = (pad + long(&path) - arrow).min(right - pad - filter);
             c.fill((pad - edge) as i32, 0, (end - pad + 2.0 * edge) as i32, h as i32, MARK);
         }
         let last = path.len() - 1;
@@ -210,8 +229,7 @@ impl Tiles {
         }
         if filter > 0.0 {
             c.text(font, size, (x, 0.0, h), &p.filter, FOUND);
-            x += font.width(size, &p.filter) + size * 0.06;
-            c.fill(x as i32, (h * 0.18) as i32, (size * 0.1).round() as i32, (h * 0.64) as i32, FOUND);
+            caret(&mut c, x + font.width(size, &p.filter), FOUND);
         }
         c.finish()
     }

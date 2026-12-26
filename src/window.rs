@@ -50,7 +50,8 @@ enum Event {
     Open(Vec<Photo>, Option<usize>),
     /// The folder chosen in the browser has been read.
     Folder(PathBuf, Vec<Photo>),
-    Pasted(Pasted),
+    /// The text from the clipboard.
+    Pasted(String, Pasted),
 }
 
 struct Start {
@@ -191,9 +192,9 @@ impl ApplicationHandler<Event> for App {
             match ev {
                 Event::Wake => v.stale |= v.browser.as_mut().is_some_and(|(p, _)| p.poll()),
                 Event::Open(photos, start) => v.replace(photos, start),
-                Event::Pasted(text) => {
+                Event::Pasted(text, meaning) => {
                     let Some((p, _)) = &mut v.browser else { return };
-                    p.paste(text);
+                    p.paste(&text, meaning);
                     v.stale = true;
                 }
                 Event::Folder(dir, photos) => {
@@ -318,9 +319,15 @@ impl ApplicationHandler<Event> for App {
                     self.lone_shift = event.physical_key == PhysicalKey::Code(KeyCode::ShiftRight)
                         && (self.mods - ModifiersState::SHIFT).is_empty();
                 }
-                if v.browser.is_some() {
+                if let Some((p, _)) = &mut v.browser {
+                    let esc = event.logical_key == Key::Named(NamedKey::Escape);
+                    // The first Esc only drops the typed path, and a long press does no more than that.
+                    if esc && (event.repeat || p.cancel()) {
+                        v.stale = true;
+                        return v.window.request_redraw();
+                    }
                     // Started with the folders: there are no photos to go back to.
-                    if event.logical_key == Key::Named(NamedKey::Escape) && v.viewer.photos.is_empty() {
+                    if esc && v.viewer.photos.is_empty() {
                         return el.exit();
                     }
                     v.browser_key(&event, self.mods, &self.proxy);
@@ -402,23 +409,26 @@ impl View {
             Key::Named(NamedKey::Tab) if mods.shift_key() => p.parent(),
             Key::Named(NamedKey::Tab) => p.inside(),
             // A long press erases the text or opens the folders, but does not run up the tree.
-            Key::Named(NamedKey::Backspace) if event.repeat && p.filter.is_empty() => {}
+            Key::Named(NamedKey::Backspace) if event.repeat && p.filter.is_empty() && p.edit.is_none() => {}
             Key::Named(NamedKey::Backspace) => p.backspace(),
+            Key::Named(NamedKey::Delete) => p.erase(),
             // Not on repeat: a long press must not run down the tree.
             Key::Named(NamedKey::Enter) if event.repeat => {}
+            Key::Named(NamedKey::Enter) if p.edit.is_some() => p.go_typed(),
             Key::Named(NamedKey::Enter) => self.open_folder(proxy),
             _ if event.repeat && mods.control_key() => {}
             // By key position, so that they work in any keyboard layout.
             _ if mods.control_key() => match event.physical_key {
                 PhysicalKey::Code(KeyCode::KeyA) => p.mark(),
                 PhysicalKey::Code(KeyCode::KeyC) if p.marked => {
-                    p.note = if copy(p.dir.as_os_str().as_bytes()) { "copied" } else { "cannot copy" };
+                    p.note = if copy(p.copied().as_os_str().as_bytes()) { "copied" } else { "cannot copy" };
                 }
                 PhysicalKey::Code(KeyCode::KeyV) => {
                     let proxy = proxy.clone();
                     std::thread::spawn(move || {
                         let text = clipboard().unwrap_or_default();
-                        let _ = proxy.send_event(Event::Pasted(browser::pasted(&text)));
+                        let meaning = browser::pasted(&text);
+                        let _ = proxy.send_event(Event::Pasted(text, meaning));
                     });
                 }
                 _ => {}

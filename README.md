@@ -67,7 +67,7 @@ The other keys depend on what is on the screen:
 | Right `Shift`, `Backspace`, mouse back button | one level up |
 | Click on the path | go to that level |
 | Letters | show only the folders with them in the name |
-| `Ctrl+A`, `Ctrl+C` | select and copy the path |
+| `Ctrl+A` | select the path: copy it with `Ctrl+C`, erase it, or type another one and press `Enter` |
 | `Ctrl+V` | go to a copied path |
 | `Esc` | back to the photos |
 

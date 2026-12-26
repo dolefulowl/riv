@@ -23,7 +23,7 @@ Backspace or : (colon): browse folders, q or Esc: quit.
 
 Folders: arrows: choose, Enter: open the photos, Tab: look inside, right Shift: one level up,
 letters: show only the folders with them in the name, Ctrl+V: go to a copied path,
-Ctrl+A and Ctrl+C: select and copy the path, Esc: close.
+Ctrl+A: select the path to copy it (Ctrl+C) or to type another one and press Enter, Esc: close.
 
   --open <photo>    open a photo and browse its folder; all such launches share one window
   --browse <folder> start with the folders inside it (default: the current folder)

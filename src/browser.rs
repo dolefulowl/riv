@@ -118,8 +118,10 @@ pub struct Browser {
     /// The folder to select once the list is there: the one we came up from.
     came_from: Option<String>,
     pub note: &'static str,
-    /// The path is selected, ready to be copied. Any other input removes the selection.
+    /// The whole path is selected: it can be copied, erased or typed over.
     pub marked: bool,
+    /// The text typed in place of the path. Choosing a folder in any other way cancels it.
+    pub edit: Option<String>,
     /// The folder being read after Enter. Any further input cancels it.
     pub opening: Option<PathBuf>,
     found: Receiver<Found>,
@@ -230,6 +232,7 @@ impl Browser {
             came_from: None,
             note: "",
             marked: false,
+            edit: None,
             opening: None,
             found: channel().1,
             wake,
@@ -303,28 +306,95 @@ impl Browser {
     fn touch(&mut self) {
         self.note = "";
         self.marked = false;
+        self.edit = None;
         self.opening = None;
     }
 
     pub fn mark(&mut self) {
-        self.touch();
+        self.note = "";
+        self.opening = None;
         self.marked = true;
     }
 
+    /// Esc: drops the selection and the typed path. false: there was nothing to drop.
+    pub fn cancel(&mut self) -> bool {
+        let editing = self.marked || self.edit.is_some();
+        if editing {
+            self.touch();
+        }
+        editing
+    }
+
+    /// The text to type a path into. The selected one is replaced. None: the path is not being edited.
+    fn editor(&mut self) -> Option<&mut String> {
+        self.note = "";
+        if std::mem::take(&mut self.marked) {
+            self.edit = Some(String::new());
+            self.filter.clear();
+            self.apply();
+        }
+        self.edit.as_mut()
+    }
+
     pub fn insert(&mut self, s: &str) {
+        let s = s.chars().filter(|c| !c.is_control());
+        // A key without a text, such as Ctrl, must not erase the selection.
+        if s.clone().next().is_none() {
+            return;
+        }
+        if let Some(text) = self.editor() {
+            return text.extend(s);
+        }
         self.touch();
-        self.filter.extend(s.chars().filter(|c| !c.is_control()));
+        self.filter.extend(s);
         self.came_from = None;
         self.apply();
     }
 
-    /// Erases the filter; when there is none, goes one level up.
+    /// Erases the selected path, or a character; when there is nothing to erase, goes one level up.
     pub fn backspace(&mut self) {
+        let marked = self.marked;
+        if let Some(text) = self.editor() {
+            if !marked {
+                text.pop();
+            }
+            return;
+        }
         if self.filter.pop().is_none() {
             return self.parent();
         }
         self.touch();
         self.apply();
+    }
+
+    /// Delete: erases the selected path.
+    pub fn erase(&mut self) {
+        if self.marked {
+            self.backspace();
+        }
+    }
+
+    /// What Ctrl+C takes: the full path, or the text typed in its place.
+    pub fn copied(&self) -> PathBuf {
+        self.edit.as_ref().map_or(self.dir.clone(), PathBuf::from)
+    }
+
+    /// Enter after typing a path.
+    pub fn go_typed(&mut self) {
+        let text = self.edit.clone().unwrap_or_default();
+        if text.trim().is_empty() {
+            return self.touch();
+        }
+        let place = match pasted(&text) {
+            Pasted::Place(place) => Some(place),
+            // Relative to the current folder.
+            Pasted::Text(s) => Place::find(&self.dir.join(s)),
+            Pasted::Missing => None,
+        };
+        match place {
+            Some(place) => self.go(place),
+            None => self.note = "no such folder",
+        }
     }
 
     /// Moves over the tiles. Back from the first row is the current folder itself.
@@ -375,12 +445,21 @@ impl Browser {
         self.go(Place { dir, chosen });
     }
 
-    pub fn paste(&mut self, p: Pasted) {
+    /// The text from the clipboard and what it means.
+    pub fn paste(&mut self, text: &str, p: Pasted) {
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+        // In the middle of typing it is just a part of the path.
+        if !self.marked && self.edit.as_ref().is_some_and(|t| !t.is_empty()) {
+            return self.insert(line);
+        }
         match p {
             Pasted::Place(place) => self.go(place),
             Pasted::Text(s) => self.insert(&s),
+            Pasted::Missing if line.is_empty() => self.note = "nothing to paste",
             Pasted::Missing => {
-                self.touch();
+                // The path stays in the line, so that a mistake can be corrected.
+                self.mark();
+                self.insert(line);
                 self.note = "no such folder";
             }
         }
@@ -549,16 +628,65 @@ mod tests {
             assert_eq!(unescape("/100%/%zz%"), Path::new("/100%/%zz%"));
             assert!(matches!(pasted("/no/such/folder"), Pasted::Missing) && matches!(pasted(" \n"), Pasted::Missing));
 
-            b.paste(pasted("old"));
+            let paste = |b: &mut Browser, s: &str| b.paste(s, pasted(s));
+            paste(&mut b, "old");
             assert_eq!(names(&b), ["Old 2026-1"], "not a path: a part of a name");
-            b.paste(pasted(&format!("{p}/empty")));
+            paste(&mut b, &format!("{p}/empty"));
             wait(&mut b);
             assert_eq!((names(&b), b.selected, b.filter.as_str()), (vec!["empty", "pics"], Some(0), ""));
+            paste(&mut b, "");
+            assert_eq!((b.note(), &b.edit), ("nothing to paste", &None));
+            paste(&mut b, "/no/such/folder\n");
+            assert_eq!((b.note(), b.edit.as_deref()), ("no such folder", Some("/no/such/folder")));
+            assert_eq!(b.dir, d, "still in the same place");
+
+            // Select all and paste over.
             b.mark();
-            assert!(b.marked);
-            b.paste(Pasted::Missing);
-            assert!(!b.marked, "other input removes the selection");
-            assert_eq!((b.note(), &b.dir), ("no such folder", &d));
+            paste(&mut b, &format!("{p}/pics"));
+            wait(&mut b);
+            assert_eq!((&b.dir, b.marked, &b.edit), (&d.join("pics"), false, &None));
+        });
+    }
+
+    #[test]
+    fn the_path_can_be_erased_and_typed() {
+        with("edit", |mut b, d| {
+            let d = d.canonicalize().unwrap();
+            b.insert("old");
+            b.mark();
+            b.insert("");
+            assert!(b.marked, "a key without a text keeps the selection");
+            assert_eq!(b.copied(), b.dir);
+            b.backspace();
+            assert_eq!((b.edit.as_deref(), b.filter.as_str(), b.len()), (Some(""), "", 3));
+            b.backspace();
+            assert_eq!((b.edit.as_deref(), b.dir.ends_with("pics")), (Some(""), true), "does not go up");
+            b.insert(&format!("{}/emptyy", d.display()));
+            b.go_typed();
+            assert_eq!(b.note(), "no such folder");
+            b.backspace();
+            b.paste("/", pasted("/"));
+            assert_eq!(b.edit, Some(format!("{}/empty/", d.display())), "pasted into the typed text");
+            b.go_typed();
+            wait(&mut b);
+            assert_eq!((&b.dir, b.selected, &b.edit), (&d, Some(0), &None));
+
+            b.mark();
+            b.insert("pics");
+            assert_eq!(b.edit.as_deref(), Some("pics"), "typed over the selected path");
+            b.go_typed();
+            wait(&mut b);
+            assert_eq!(b.dir, d.join("pics"), "relative to the current folder");
+
+            b.mark();
+            b.erase();
+            b.erase();
+            assert!(b.cancel() && !b.cancel());
+            assert_eq!((&b.dir, &b.edit), (&d.join("pics"), &None));
+            b.mark();
+            b.erase();
+            b.step(1, 0, 2);
+            assert_eq!(b.edit, None, "choosing a folder brings the path back");
         });
     }
 
