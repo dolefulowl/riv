@@ -391,7 +391,7 @@ mod tests {
             std::fs::create_dir_all(d.join("p").join(f)).unwrap();
             image::RgbImage::from_pixel(90, 60, image::Rgb(c)).save(d.join("p").join(f).join("1.png")).unwrap();
         }
-        let mut p = Browser::new(&d.join("p/a"), Arc::new(|| ()));
+        let mut p = Browser::new(crate::browser::Place::above(&d.join("p/a")), Arc::new(|| ()));
         let shot = shot(&mut p, &d, (1000, 700), 1.0);
         std::fs::remove_dir_all(d).unwrap();
         let Some((img, t)) = shot else { return };

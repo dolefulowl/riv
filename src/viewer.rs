@@ -1037,6 +1037,21 @@ mod tests {
     }
 
     #[test]
+    fn starts_without_photos_and_gets_them_later() {
+        let Some((v, d)) = viewer_of("later", 40, 30) else { return };
+        let (photos, _) = crate::loader::scan(std::slice::from_ref(&d));
+        let mut v = Viewer::new(Vec::new(), v.gpu, d.clone(), 1, (800.0, 600.0), Arc::new(|| ()));
+        v.resize(1000, 700);
+        v.update(0.01);
+        assert_eq!(v.current(), None);
+        v.replace(photos, None);
+        assert!(v.target.upp.is_finite() && v.target.x.is_finite() && v.target.y.is_finite());
+        v.open();
+        assert!(v.is_focused());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn tilting_the_wheel_keeps_the_way_back() {
         let Some(mut v) = viewer("tilt") else { return };
         let grid = v.target;

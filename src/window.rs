@@ -2,7 +2,7 @@
 
 use crate::gpu::Gpu;
 use crate::loader::{self, Photo};
-use crate::browser::Browser;
+use crate::browser::{self, Browser, Pasted, Place};
 use crate::text::Font;
 use crate::tiles::Tiles;
 use crate::viewer::Viewer;
@@ -17,6 +17,15 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
+/// The text from the clipboard. winit does not give access to it, the usual tools do.
+fn clipboard() -> Option<String> {
+    let run = |cmd: &str, args: &[&str]| {
+        let out = std::process::Command::new(cmd).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    run("wl-paste", &["-n", "-t", "text"]).or_else(|| run("xclip", &["-o", "-selection", "clipboard"]))
+}
+
 /// With the pauses between attempts this is about five seconds.
 const MAX_FAILURES: u32 = 100;
 
@@ -27,11 +36,14 @@ enum Event {
     Open(Vec<Photo>, Option<usize>),
     /// The folder chosen in the browser has been read.
     Folder(PathBuf, Vec<Photo>),
+    Pasted(Pasted),
 }
 
 struct Start {
     photos: Vec<Photo>,
     photo: Option<usize>,
+    /// Start with the folders. There may be no photos then.
+    browse: Option<Place>,
     cache: PathBuf,
     threads: usize,
     /// Own window class, so that Hyprland rules can tell a file manager click from a normal launch.
@@ -39,6 +51,9 @@ struct Start {
 }
 
 fn title(n: usize) -> String {
+    if n == 0 {
+        return "riv".into();
+    }
     format!("riv - {n} photo{}", if n == 1 { "" } else { "s" })
 }
 
@@ -76,6 +91,7 @@ struct App {
 pub fn run(
     photos: Vec<Photo>,
     photo: Option<usize>,
+    browse: Option<Place>,
     cache: PathBuf,
     threads: usize,
     single: Option<(Receiver<Vec<PathBuf>>, &'static str)>,
@@ -96,7 +112,7 @@ pub fn run(
         });
     }
     let mut app = App {
-        start: Some(Start { photos, photo, cache, threads, class }),
+        start: Some(Start { photos, photo, browse, cache, threads, class }),
         proxy: el.create_proxy(),
         view: None,
         last_frame: None,
@@ -113,7 +129,7 @@ pub fn run(
 
 impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        let Some(Start { photos, photo, cache, threads, class }) = self.start.take() else { return };
+        let Some(Start { photos, photo, browse, cache, threads, class }) = self.start.take() else { return };
         let attrs = Window::default_attributes()
             .with_title(title(photos.len()))
             .with_name(class, class);
@@ -149,6 +165,11 @@ impl ApplicationHandler<Event> for App {
         window.request_redraw();
         let surface = Some(surface);
         self.view = Some(View { window, instance, surface, failures: 0, config, viewer, browser: None, stale: false });
+        if let Some(place) = browse
+            && !self.browse(place)
+        {
+            el.exit();
+        }
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, ev: Event) {
@@ -156,6 +177,11 @@ impl ApplicationHandler<Event> for App {
             match ev {
                 Event::Wake => v.stale |= v.browser.as_mut().is_some_and(|(p, _)| p.poll()),
                 Event::Open(photos, start) => v.replace(photos, start),
+                Event::Pasted(text) => {
+                    let Some((p, _)) = &mut v.browser else { return };
+                    p.paste(text);
+                    v.stale = true;
+                }
                 Event::Folder(dir, photos) => {
                     // The browser may have been closed or moved on meanwhile.
                     let Some((p, _)) = v.browser.as_mut().filter(|(p, _)| p.opening.as_ref() == Some(&dir)) else {
@@ -229,7 +255,7 @@ impl ApplicationHandler<Event> for App {
                     if let Some(dir) = t.link(c) {
                         // The next click there is a separate one, not a double click on what appears.
                         self.last_click = None;
-                        p.go(dir);
+                        p.climb(dir);
                         v.stale = true;
                         return v.window.request_redraw();
                     }
@@ -279,6 +305,10 @@ impl ApplicationHandler<Event> for App {
                         && (self.mods - ModifiersState::SHIFT).is_empty();
                 }
                 if v.browser.is_some() {
+                    // Started with the folders: there are no photos to go back to.
+                    if event.logical_key == Key::Named(NamedKey::Escape) && v.viewer.photos.is_empty() {
+                        return el.exit();
+                    }
                     v.browser_key(&event, self.mods, &self.proxy);
                     return v.window.request_redraw();
                 }
@@ -286,14 +316,11 @@ impl ApplicationHandler<Event> for App {
                 let colon = self.mods.shift_key() && event.physical_key == PhysicalKey::Code(KeyCode::Semicolon);
                 let up = event.logical_key == Key::Named(NamedKey::Backspace) && !event.repeat;
                 if colon || up || event.logical_key.as_ref() == Key::Character(":") {
-                    if self.font.is_none() {
-                        match Font::system() {
-                            Ok(f) => self.font = Some(f),
-                            Err(e) => return eprintln!("no font for the folder names: {e}"),
-                        }
-                    }
-                    v.open_browser(&self.proxy);
-                    return v.window.request_redraw();
+                    // Around the folder of the open photo, or of the first one.
+                    let Some(i) = v.viewer.current() else { return };
+                    let place = Place::above(v.viewer.photos[i].path.parent().unwrap_or(Path::new("")));
+                    self.browse(place);
+                    return;
                 }
                 // By key position, so that it works in any keyboard layout.
                 if event.physical_key == PhysicalKey::Code(KeyCode::KeyQ) {
@@ -349,19 +376,6 @@ impl View {
         });
     }
 
-    /// Starts at the folder of the open photo, or of the first one.
-    fn open_browser(&mut self, proxy: &EventLoopProxy<Event>) {
-        let photo = &self.viewer.photos[self.viewer.current().unwrap_or(0)].path;
-        let photo = std::path::absolute(photo).unwrap_or(photo.clone());
-        let proxy = proxy.clone();
-        let wake = Arc::new(move || {
-            let _ = proxy.send_event(Event::Wake);
-        });
-        let tiles = Tiles::new(&self.viewer.cache, self.size(), self.window.scale_factor(), wake.clone());
-        self.browser = Some((Browser::new(photo.parent().unwrap_or(Path::new("/")), wake), tiles));
-        self.stale = true;
-    }
-
     fn browser_key(&mut self, event: &KeyEvent, mods: ModifiersState, proxy: &EventLoopProxy<Event>) {
         let Some((p, t)) = &mut self.browser else { return };
         self.stale = true;
@@ -379,7 +393,15 @@ impl View {
             // Not on repeat: a long press must not run down the tree.
             Key::Named(NamedKey::Enter) if event.repeat => {}
             Key::Named(NamedKey::Enter) => self.open_folder(proxy),
-            _ if mods.control_key() => {}
+            _ if mods.control_key() => {
+                if event.physical_key == PhysicalKey::Code(KeyCode::KeyV) && !event.repeat {
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        let text = clipboard().unwrap_or_default();
+                        let _ = proxy.send_event(Event::Pasted(browser::pasted(&text)));
+                    });
+                }
+            }
             // A long press on the colon that opened the browser.
             Key::Character(":" | "Ж") if event.repeat => {}
             _ => p.insert(event.text.as_deref().unwrap_or_default()),
@@ -417,6 +439,29 @@ impl View {
 }
 
 impl App {
+    /// Shows the folders. false: it is not possible.
+    fn browse(&mut self, place: Place) -> bool {
+        let Some(v) = &mut self.view else { return false };
+        if self.font.is_none() {
+            match Font::system() {
+                Ok(f) => self.font = Some(f),
+                Err(e) => {
+                    eprintln!("no font for the folder names: {e}");
+                    return false;
+                }
+            }
+        }
+        let proxy = self.proxy.clone();
+        let wake = Arc::new(move || {
+            let _ = proxy.send_event(Event::Wake);
+        });
+        let tiles = Tiles::new(&v.viewer.cache, v.size(), v.window.scale_factor(), wake.clone());
+        v.browser = Some((Browser::new(place, wake), tiles));
+        v.stale = true;
+        v.window.request_redraw();
+        true
+    }
+
     fn redraw(&mut self, el: &ActiveEventLoop) {
         use wgpu::CurrentSurfaceTexture as T;
         let Some(v) = &mut self.view else { return };

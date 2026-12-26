@@ -36,6 +36,7 @@ riv ~/Pictures                 # one folder
 riv ~/Pictures/a ~/Pictures/b  # several folders in one grid
 riv one.jpg two.png            # only these photos
 riv --open photo.jpg           # open a photo and browse its folder
+riv --browse ~/Pictures        # choose a folder first
 ```
 
 | Input | Action |
@@ -56,7 +57,7 @@ The other keys depend on what is on the screen:
 | `Del` / `End` | | zoom in | zoom in / out |
 | `+` / `-` | number of columns | zoom in | zoom in / out |
 
-`Backspace` or `:` shows the neighboring folders as tiles with covers. The number is how many photos a folder has.
+`Backspace` or `:` shows the neighboring folders as tiles with covers. The number is how many photos a folder has. If there are none, the cover comes from its subfolders.
 
 | Input in the folders | Action |
 |---|---|
@@ -66,6 +67,7 @@ The other keys depend on what is on the screen:
 | Right `Shift`, `Backspace`, mouse back button | one level up |
 | Click on the path | go to that level |
 | Letters | show only the folders with them in the name |
+| `Ctrl+V` | go to a copied path (needs `wl-clipboard`, or `xclip` on X11) |
 | `Esc` | back to the photos |
 
 Subfolders and hidden files are skipped. Run `riv --help` for all options.

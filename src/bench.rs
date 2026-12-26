@@ -154,7 +154,7 @@ pub fn run(photos: Vec<Photo>, cache: PathBuf, threads: usize, out: &Path) {
 
     // The folder browser one level above the photos, at a common scale of a 4K monitor.
     let dir = std::path::absolute(&b.v.photos[0].path).unwrap();
-    let mut p = crate::browser::Browser::new(dir.parent().unwrap(), Arc::new(|| ()));
+    let mut p = crate::browser::Browser::new(crate::browser::Place::above(dir.parent().unwrap()), Arc::new(|| ()));
     let font = crate::text::Font::system().expect("no font");
     let size = (W as f64, H as f64);
     let mut tiles = crate::tiles::Tiles::new(&b.v.cache, size, 1.5, Arc::new(|| ()));

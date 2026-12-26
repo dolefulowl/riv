@@ -22,9 +22,10 @@ Del/End or +/-: zoom an open photo in and out, +/- in the grid: number of column
 Backspace or : (colon): browse folders, q or Esc: quit.
 
 Folders: arrows: choose, Enter: open the photos, Tab: look inside, right Shift: one level up,
-letters: show only the folders with them in the name, Esc: close.
+letters: show only the folders with them in the name, Ctrl+V: go to a copied path, Esc: close.
 
   --open <photo>    open a photo and browse its folder; all such launches share one window
+  --browse <folder> start with the folders inside it (default: the current folder)
   --cache <folder>  where to keep thumbnails (default: ~/.cache/riv)
   --bench <folder>  benchmark without a window, frame captures go to the given folder";
 
@@ -47,17 +48,19 @@ fn main() {
     let mut cache = None;
     let mut bench_out = None;
     let mut open = false;
+    let mut browse = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
         match a.to_str() {
             Some("-h" | "--help") => return println!("{HELP}"),
             Some("--open") => open = true,
+            Some("--browse") => browse = true,
             Some("--cache") => cache = args.next().map(PathBuf::from),
             Some("--bench") => bench_out = args.next().map(PathBuf::from),
             _ => paths.push(PathBuf::from(a)),
         }
     }
-    if paths.is_empty() {
+    if paths.is_empty() && !browse {
         eprintln!("{HELP}");
         std::process::exit(2);
     }
@@ -72,6 +75,14 @@ fn main() {
     }
     // Two cores are left to the system.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(2, 8);
+    if browse {
+        let path = paths.first().cloned().unwrap_or(PathBuf::from("."));
+        let Some(place) = browser::Place::find(&path) else {
+            cannot_open(&[path]);
+            std::process::exit(1);
+        };
+        return window::run(Vec::new(), None, Some(place), cache, threads, None);
+    }
     if open {
         return open_photo(paths, cache, threads);
     }
@@ -89,7 +100,7 @@ fn main() {
             println!("headers of {} photos: {:.1} ms", photos.len(), t.elapsed().as_secs_f64() * 1e3);
             bench::run(photos, cache, threads, &out)
         }
-        None => window::run(photos, None, cache, threads, None),
+        None => window::run(photos, None, None, cache, threads, None),
     }
 }
 
@@ -122,7 +133,7 @@ fn open_photo(paths: Vec<PathBuf>, cache: PathBuf, threads: usize) {
             None => std::process::exit(1),
         }
     };
-    window::run(photos, start, cache, threads, clicks.map(|c| (c, "riv-photo")));
+    window::run(photos, start, None, cache, threads, clicks.map(|c| (c, "riv-photo")));
 }
 
 /// stderr is not visible from the file manager, so a notification reports the error.

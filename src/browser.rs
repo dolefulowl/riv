@@ -2,12 +2,15 @@
 //! Knows nothing about the window, tiles.rs draws it.
 
 use crate::loader::{is_image, natural};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+/// How many folders to look into for the cover of a folder without photos of its own.
+const DEEP: usize = 60;
 /// A normal disk answers within this time, so the tiles do not blink. A sleeping one is not waited for.
 const PATIENCE: Duration = Duration::from_millis(50);
 
@@ -23,6 +26,81 @@ pub struct Folder {
 enum Found {
     Folders(Vec<String>),
     Photos(usize, Option<(usize, Vec<PathBuf>)>),
+    /// A cover from the subfolders.
+    Cover(usize, Vec<PathBuf>),
+}
+
+/// What to show: a folder and the chosen one in it.
+#[derive(Debug, PartialEq)]
+pub struct Place {
+    dir: PathBuf,
+    chosen: Option<String>,
+}
+
+impl Place {
+    /// One level above the folder, with the folder chosen: its neighbors are around it.
+    pub fn above(folder: &Path) -> Place {
+        let folder = std::path::absolute(folder).unwrap_or(folder.to_path_buf());
+        match (folder.parent(), folder.file_name()) {
+            (Some(up), Some(name)) => {
+                Place { dir: up.to_path_buf(), chosen: Some(name.to_string_lossy().into_owned()) }
+            }
+            _ => Place { dir: folder, chosen: None },
+        }
+    }
+
+    /// The contents of a folder; if there is nothing to choose from, the folder itself among its neighbors.
+    /// For a file, its folder.
+    pub fn find(path: &Path) -> Option<Place> {
+        // Also removes ".." from the path.
+        let path = path.canonicalize().ok()?;
+        if !path.is_dir() {
+            return path.parent().map(Place::above);
+        }
+        if folders(&path).iter().any(|n| !n.starts_with('.')) {
+            return Some(Place { dir: path, chosen: None });
+        }
+        Some(Place::above(&path))
+    }
+}
+
+pub enum Pasted {
+    Place(Place),
+    /// Not a path: a part of a name to look for.
+    Text(String),
+    Missing,
+}
+
+/// Understands a path from a terminal and a link from a file manager.
+pub fn pasted(text: &str) -> Pasted {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let line = ['"', '\''].iter().find_map(|&q| line.strip_prefix(q)?.strip_suffix(q)).unwrap_or(line);
+    let path = if let Some(link) = line.strip_prefix("file://") {
+        unescape(link)
+    } else if line == "~" || line.starts_with("~/") {
+        std::env::home_dir().unwrap_or_default().join(line[1..].trim_start_matches('/'))
+    } else if line.starts_with('/') {
+        PathBuf::from(line)
+    } else if line.is_empty() {
+        return Pasted::Missing;
+    } else {
+        return Pasted::Text(line.to_string());
+    };
+    Place::find(&path).map_or(Pasted::Missing, Pasted::Place)
+}
+
+/// "%20" and the like in a link.
+fn unescape(link: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let (b, mut out, mut i) = (link.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        let code = (b[i] == b'%')
+            .then(|| link.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()))
+            .flatten();
+        out.push(code.unwrap_or(b[i]));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    std::ffi::OsString::from_vec(out).into()
 }
 
 pub struct Browser {
@@ -58,13 +136,56 @@ fn folders(dir: &Path) -> Vec<String> {
     v
 }
 
-/// The number of photos and the ones for the cover, spread evenly over the folder.
+/// The photos of a folder and its visible subfolders, both in the order of names. Links are not followed.
+fn read(dir: &Path) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let (mut photos, mut dirs) = (Vec::new(), Vec::new());
+    for e in fs::read_dir(dir).ok()?.flatten() {
+        let path = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => {
+                if !e.file_name().as_encoded_bytes().starts_with(b".") {
+                    dirs.push(path);
+                }
+            }
+            Ok(_) if is_image(&path) => photos.push(path),
+            _ => {}
+        }
+    }
+    for v in [&mut photos, &mut dirs] {
+        v.sort_by_cached_key(|p| natural(&p.file_name().unwrap_or_default().to_string_lossy()));
+    }
+    Some((photos, dirs))
+}
+
+/// Four photos spread evenly over the folder, or a single one if there are fewer than four.
+fn spread(photos: &[PathBuf]) -> Vec<PathBuf> {
+    let n = if photos.len() < 4 { 1 } else { 4 };
+    (0..n).filter_map(|k| photos.get(k * photos.len() / n).cloned()).collect()
+}
+
 fn count(dir: &Path) -> Option<(usize, Vec<PathBuf>)> {
-    let photo = |e: &fs::DirEntry| is_image(&e.path()) && e.file_type().is_ok_and(|t| !t.is_dir());
-    let mut v: Vec<PathBuf> = fs::read_dir(dir).ok()?.flatten().filter(photo).map(|e| e.path()).collect();
-    v.sort_by_cached_key(|p| natural(&p.file_name().unwrap_or_default().to_string_lossy()));
-    let covers = if v.len() < 4 { 1 } else { 4 };
-    Some((v.len(), (0..covers).filter_map(|k| v.get(k * v.len() / covers).cloned()).collect()))
+    let (photos, _) = read(dir)?;
+    Some((photos.len(), spread(&photos)))
+}
+
+/// A cover from the nearest subfolders with photos, one photo from each while there are enough of them.
+fn deep_cover(dir: &Path) -> Vec<PathBuf> {
+    let mut queue = VecDeque::from([dir.to_path_buf()]);
+    let mut found: Vec<Vec<PathBuf>> = Vec::new();
+    for _ in 0..DEEP {
+        let Some(d) = queue.pop_front() else { break };
+        let Some((photos, dirs)) = read(&d) else { continue };
+        queue.extend(dirs);
+        if !photos.is_empty() {
+            found.push(spread(&photos));
+        }
+        if found.len() == 4 {
+            break;
+        }
+    }
+    let mut v: Vec<PathBuf> = (0..4).flat_map(|k| found.iter().filter_map(move |f| f.get(k).cloned())).collect();
+    v.truncate(if v.len() < 4 { 1 } else { 4 });
+    v
 }
 
 fn search(dir: PathBuf, tx: Sender<Found>, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -73,9 +194,22 @@ fn search(dir: PathBuf, tx: Sender<Found>, wake: Arc<dyn Fn() + Send + Sync>) {
         return;
     }
     wake();
+    let mut empty = Vec::new();
     for (i, n) in names.iter().enumerate() {
+        let found = count(&dir.join(n));
+        if found.as_ref().is_some_and(|f| f.0 == 0) {
+            empty.push(i);
+        }
         // The browser has moved on or was closed.
-        if tx.send(Found::Photos(i, count(&dir.join(n)))).is_err() {
+        if tx.send(Found::Photos(i, found)).is_err() {
+            return;
+        }
+        wake();
+    }
+    // Later, as it reads many more folders.
+    for i in empty {
+        let cover = deep_cover(&dir.join(&names[i]));
+        if tx.send(Found::Cover(i, cover)).is_err() {
             return;
         }
         wake();
@@ -83,10 +217,9 @@ fn search(dir: PathBuf, tx: Sender<Found>, wake: Arc<dyn Fn() + Send + Sync>) {
 }
 
 impl Browser {
-    /// Starts one level above the folder, with the folder chosen: its neighbors are around it.
-    pub fn new(folder: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> Browser {
+    pub fn new(place: Place, wake: Arc<dyn Fn() + Send + Sync>) -> Browser {
         let mut b = Browser {
-            dir: std::path::absolute(folder).unwrap_or(folder.to_path_buf()),
+            dir: PathBuf::new(),
             filter: String::new(),
             folders: Vec::new(),
             shown: Vec::new(),
@@ -98,11 +231,7 @@ impl Browser {
             found: channel().1,
             wake,
         };
-        if b.dir.parent().is_some() {
-            b.parent();
-        } else {
-            b.list();
-        }
+        b.go(place);
         b
     }
 
@@ -130,6 +259,7 @@ impl Browser {
                 (self.folders[i].photos, self.folders[i].covers) = (Some(n), covers);
             }
             Found::Photos(_, None) => {}
+            Found::Cover(i, covers) => self.folders[i].covers = covers,
         }
     }
 
@@ -222,26 +352,41 @@ impl Browser {
         if self.note.is_empty() && self.listed && self.shown.is_empty() { "no folders here" } else { self.note }
     }
 
-    /// Shows another folder. If it is above the current one, the way back down is chosen.
-    pub fn go(&mut self, dir: PathBuf) {
+    pub fn go(&mut self, place: Place) {
         self.touch();
-        let below = self.dir.strip_prefix(&dir).ok().and_then(|rest| rest.iter().next());
-        self.came_from = below.map(|n| n.to_string_lossy().into_owned());
         self.filter.clear();
-        self.dir = dir;
+        (self.dir, self.came_from) = (place.dir, place.chosen);
         self.list();
+    }
+
+    /// Goes to a level of the path. The way back down is chosen.
+    pub fn climb(&mut self, dir: PathBuf) {
+        let below = self.dir.strip_prefix(&dir).ok().and_then(|rest| rest.iter().next());
+        let chosen = below.map(|n| n.to_string_lossy().into_owned());
+        self.go(Place { dir, chosen });
+    }
+
+    pub fn paste(&mut self, p: Pasted) {
+        match p {
+            Pasted::Place(place) => self.go(place),
+            Pasted::Text(s) => self.insert(&s),
+            Pasted::Missing => {
+                self.touch();
+                self.note = "no such folder";
+            }
+        }
     }
 
     /// Looks inside the selected folder, or the first one.
     pub fn inside(&mut self) {
         if let Some(&i) = self.shown.get(self.selected.unwrap_or(0)) {
-            self.go(self.dir.join(&self.folders[i].name));
+            self.go(Place { dir: self.dir.join(&self.folders[i].name), chosen: None });
         }
     }
 
     pub fn parent(&mut self) {
         if let Some(up) = self.dir.parent() {
-            self.go(up.to_path_buf());
+            self.climb(up.to_path_buf());
         }
     }
 
@@ -299,7 +444,7 @@ mod tests {
         for f in ["1.jpg", "2.PNG", "notes.txt"] {
             fs::write(d.join("pics/2026-2").join(f), "").unwrap();
         }
-        let mut b = Browser::new(&d.join("pics/2026-2"), Arc::new(|| ()));
+        let mut b = Browser::new(Place::above(&d.join("pics/2026-2")), Arc::new(|| ()));
         wait(&mut b);
         check(b, &d);
         fs::remove_dir_all(d).unwrap();
@@ -354,6 +499,58 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_folders_gets_a_cover_from_them() {
+        with("deep", |mut b, d| {
+            let photo = |f: &str| {
+                fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+                fs::write(d.join(f), "").unwrap();
+                d.join(f)
+            };
+            b.parent();
+            wait(&mut b);
+            assert_eq!(b.folder(1).photos, Some(0));
+            assert_eq!(b.folder(1).covers, [d.join("pics/2026-2/1.jpg")], "fewer than four: a single one");
+            assert!(b.folder(0).covers.is_empty());
+
+            let all = ["a/1.jpg", "b/x/1.jpg", "c/1.jpg", "d/1.jpg", "e/1.jpg"].map(|f| photo(&format!("empty/{f}")));
+            photo("empty/.trash/1.jpg");
+            photo("empty/a/2.jpg");
+            let near = [0, 2, 3, 4].map(|i| all[i].clone());
+            assert_eq!(deep_cover(&d.join("empty")), near, "one from each, the nearest levels first");
+        });
+    }
+
+    #[test]
+    fn a_pasted_path_leads_to_its_folder() {
+        with("paste", |mut b, d| {
+            // The temporary folder may itself be a link.
+            let d = d.canonicalize().unwrap();
+            let above = |f: &str| Some(Place::above(&d.join(f)));
+            let place = |s: String| match pasted(&s) {
+                Pasted::Place(p) => Some(p),
+                _ => None,
+            };
+            let p = d.display();
+            assert_eq!(place(format!("{p}/pics\n")), Some(Place { dir: d.join("pics"), chosen: None }));
+            assert_eq!(place(format!("'{p}/pics/2026-2/'")), above("pics/2026-2"), "nothing inside to choose from");
+            assert_eq!(place(format!("{p}/pics/2026-2/1.jpg")), above("pics/2026-2"), "a photo");
+            assert_eq!(place(format!("{p}/empty/../pics/Old 2026-1")), above("pics/Old 2026-1"));
+            let link = format!("file://{p}/pics/2026-10%20%D0%9A%D0%B0%D1%80%D0%BF%D0%B0%D1%82%D1%8B\r\n");
+            assert_eq!(place(link), above("pics/2026-10 Карпаты"));
+            assert_eq!(unescape("/100%/%zz%"), Path::new("/100%/%zz%"));
+            assert!(matches!(pasted("/no/such/folder"), Pasted::Missing) && matches!(pasted(" \n"), Pasted::Missing));
+
+            b.paste(pasted("old"));
+            assert_eq!(names(&b), ["Old 2026-1"], "not a path: a part of a name");
+            b.paste(pasted(&format!("{p}/empty")));
+            wait(&mut b);
+            assert_eq!((names(&b), b.selected, b.filter.as_str()), (vec!["empty", "pics"], Some(0), ""));
+            b.paste(Pasted::Missing);
+            assert_eq!((b.note(), &b.dir), ("no such folder", &d));
+        });
+    }
+
+    #[test]
     fn arrows_and_enter_walk_the_tree() {
         with("walk", |mut b, d| {
             assert_eq!(b.open(), Some(d.join("pics/2026-2")));
@@ -392,7 +589,7 @@ mod tests {
             assert!(["/", "~"].contains(&path[0].0.as_str()));
             b.inside();
             wait(&mut b);
-            b.go(d.to_path_buf());
+            b.climb(d.to_path_buf());
             wait(&mut b);
             assert_eq!((names(&b), b.selected), (vec!["empty", "pics"], Some(1)), "two levels up at once");
             (0..99).for_each(|_| b.parent());
