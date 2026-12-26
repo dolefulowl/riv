@@ -43,13 +43,18 @@ riv --open photo.jpg           # open a photo and browse its folder
 | Wheel | zoom to the cursor |
 | Left button | move |
 | Double click | fit a photo to the screen, again to go back |
-| `Enter` | fit the photo in the center to the screen |
-| Right `Shift` | back to the grid |
-| Arrows | neighboring photo, when one is open |
-| Arrows in the grid | move by a row or a column, if there is more beyond the screen |
-| `+` / `-` | number of columns |
+| Right `Shift` | one step back: close view, whole photo, grid |
 | `:` | open another folder |
 | `Q` / `Esc` | quit |
+
+The other keys depend on what is on the screen:
+
+| Input | Grid | Whole photo | Zoomed in |
+|---|---|---|---|
+| Arrows | choose a photo | neighboring photo | move over the photo |
+| `Enter` | open the chosen photo | | |
+| `Del` / `End` | | zoom in | zoom in / out |
+| `+` / `-` | number of columns | zoom in | zoom in / out |
 
 After `:` type a path or walk through the folders. The number on the right is how many photos a folder has.
 

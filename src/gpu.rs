@@ -26,6 +26,7 @@ pub struct Gpu {
     instances: wgpu::Buffer,
     placeholder: wgpu::BindGroup,
     broken: wgpu::BindGroup,
+    frame: wgpu::BindGroup,
 }
 
 pub struct Texture {
@@ -46,6 +47,8 @@ pub enum Paint<'a> {
     Photo(&'a Texture),
     Loading,
     Broken,
+    /// The frame around the chosen photo.
+    Frame,
 }
 
 impl Upload {
@@ -147,7 +150,8 @@ impl Gpu {
         };
         let placeholder = solid([38, 40, 46, 255]);
         let broken = solid([90, 36, 40, 255]);
-        Gpu { device, queue, max_side, pipeline, layout, sampler, instances, placeholder, broken }
+        let frame = solid([130, 180, 255, 255]);
+        Gpu { device, queue, max_side, pipeline, layout, sampler, instances, placeholder, broken, frame }
     }
 
     pub fn upload(&self, mips: Vec<Mip>) -> Upload {
@@ -215,6 +219,7 @@ impl Gpu {
                     Paint::Photo(t) => &t.bind,
                     Paint::Loading => &self.placeholder,
                     Paint::Broken => &self.broken,
+                    Paint::Frame => &self.frame,
                 };
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..4, i as u32..i as u32 + 1);

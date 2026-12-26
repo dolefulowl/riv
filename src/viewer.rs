@@ -20,6 +20,9 @@ const AHEAD_LIGHT: [(i64, i64); 10] =
     [(2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (-1, 0), (-2, 0), (-3, 0)];
 /// The level of a light copy: 1024, it is in the disk cache.
 const LIGHT: usize = 2;
+/// One press of a key: how much closer the photo gets, and which part of the screen it moves by.
+const ZOOM: f64 = 1.25;
+const PAN: f64 = 0.2;
 /// Camera animation speed, 1/s.
 const EASE: f64 = 18.0;
 
@@ -29,6 +32,16 @@ struct Slot {
     /// The long side of tex[FIT]: after a window resize it is outdated, but still good enough to show.
     fit: u32,
     failed: bool,
+}
+
+/// What the keys act on. Follows from the view alone, there is nothing to switch.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Grid,
+    /// A photo fills the screen: arrows go to its neighbors.
+    Photo(usize),
+    /// Closer than that: arrows move over the photo.
+    Close(usize),
 }
 
 pub struct Viewer {
@@ -48,6 +61,8 @@ pub struct Viewer {
     before_focus: Option<Camera>,
     /// The open photo and the view it was opened in.
     focused: Option<(usize, Camera)>,
+    /// The framed photo in the grid. Appears with the arrow keys, disappears with the mouse.
+    selected: Option<usize>,
     /// The last arrow step as an index difference: photos further that way are prepared first.
     heading: i64,
     /// How visible the ribbon is: rows continue each other while a photo is open.
@@ -98,6 +113,7 @@ impl Viewer {
             target: zero,
             before_focus: None,
             focused: None,
+            selected: None,
             heading: 1,
             ribbon: 0.0,
             own_cols: false,
@@ -155,6 +171,7 @@ impl Viewer {
         self.cam = self.target;
         self.before_focus = None;
         self.focused = None;
+        self.selected = None;
         self.heading = 1;
         self.ribbon = 0.0;
         self.dirty = true;
@@ -215,6 +232,7 @@ impl Viewer {
         let upp = (self.target.upp * 1.25f64.powf(-steps)).clamp(min, max.max(min));
         self.target.zoom_at(self.cursor, self.screen, upp);
         self.before_focus = None;
+        self.selected = None;
         self.moved();
         if steps < 0.0 {
             // When zooming out, the grid returns to the center instead of staying at the side.
@@ -237,6 +255,7 @@ impl Viewer {
     pub fn drag(&mut self, dx: f64, dy: f64) {
         self.target.x -= dx * self.target.upp;
         self.target.y -= dy * self.target.upp;
+        self.selected = None;
         self.moved();
         // Dragging follows the hand directly, without smoothing.
         self.cam.x = self.target.x;
@@ -247,6 +266,7 @@ impl Viewer {
         if let Some(mut c) = self.before_focus.take() {
             // After arrow keys the photo may be outside the old view: move the view to it.
             if let Some(i) = self.current() {
+                self.selected = self.selected.and(Some(i));
                 let r = c.to_screen(&self.grid.rects[i], self.screen);
                 let shift = |a: f64, size: f64, screen: f64| {
                     if a < 0.0 { a } else { (a + size - screen).max(0.0).min(a) }
@@ -265,28 +285,102 @@ impl Viewer {
         self.dirty = true;
     }
 
-    /// Fits the photo nearest to the screen center to the screen. The cursor does not matter.
-    pub fn open(&mut self) {
+    fn mode(&self) -> Mode {
+        let Some(i) = self.current() else { return Mode::Grid };
         if self.is_focused() {
-            return;
+            return Mode::Photo(i);
         }
-        let Some(i) = self.current() else { return };
+        let upp = self.target.upp * 1.001;
+        // A grid of one column may be larger than the screen, but nobody has zoomed into it.
+        let zoomed = self.before_focus.is_some() || upp < self.home(0.0).upp;
+        if zoomed && upp < self.fit_upp(i) {
+            return Mode::Close(i);
+        }
+        let r = self.target.to_screen(&self.grid.rects[i], self.screen);
+        if r.w < self.screen.0 * 0.5 && r.h < self.screen.1 * 0.5 { Mode::Grid } else { Mode::Photo(i) }
+    }
+
+    fn fit_upp(&self, i: usize) -> f64 {
+        Camera::fit(&self.grid.rects[i], self.screen, 1.0).upp
+    }
+
+    /// Someone has opened a photo or zoomed into it: it is not just a grid of large cells.
+    pub fn opened(&self) -> bool {
+        match self.mode() {
+            Mode::Grid => false,
+            Mode::Photo(_) => self.is_focused() || self.before_focus.is_some(),
+            Mode::Close(_) => true,
+        }
+    }
+
+    /// Fits the framed photo to the screen; without a frame, the one nearest to the center.
+    pub fn open(&mut self) {
+        let i = match self.mode() {
+            Mode::Close(_) => return,
+            Mode::Photo(_) if self.is_focused() => return,
+            Mode::Photo(i) => i,
+            Mode::Grid => match self.selected.or_else(|| self.nearest()) {
+                Some(i) => i,
+                None => return,
+            },
+        };
         self.before_focus.get_or_insert(self.target);
         self.focus(i);
         self.dirty = true;
     }
 
-    /// From an open photo back to the grid.
+    /// One step back: from a close view to the whole photo, from the photo to the grid.
     pub fn back(&mut self) {
-        if self.before_focus.is_some() {
-            return self.double_click();
+        match self.mode() {
+            Mode::Grid => {}
+            Mode::Close(i) => self.whole(i),
+            Mode::Photo(i) => {
+                self.selected = Some(i);
+                if self.before_focus.is_some() {
+                    self.double_click();
+                } else {
+                    self.target = self.home(self.target.y);
+                    self.dirty = true;
+                }
+            }
         }
-        // After the wheel there is no view to return to.
-        let home = self.home(self.target.y);
-        if self.target.upp < home.upp * 0.999 {
-            self.target = home;
-            self.dirty = true;
+    }
+
+    /// The whole photo, with a way back to the grid.
+    fn whole(&mut self, i: usize) {
+        if self.before_focus.is_none() {
+            self.before_focus = Some(self.home(self.target.y));
         }
+        self.focus(i);
+        self.dirty = true;
+    }
+
+    /// Keys zoom an open photo around the screen center, not further out than the whole photo.
+    pub fn zoom(&mut self, closer: bool) {
+        let (Mode::Photo(i) | Mode::Close(i)) = self.mode() else { return };
+        let fit = self.fit_upp(i);
+        let upp = self.target.upp.min(fit) * if closer { 1.0 / ZOOM } else { ZOOM };
+        // The same limit as for the wheel: 8 screen pixels per photo pixel.
+        let upp = upp.max(self.grid.rects[i].w / self.photos[i].size.0 as f64 / 8.0);
+        if upp * 1.001 >= fit {
+            return if closer || matches!(self.mode(), Mode::Close(_)) { self.whole(i) };
+        }
+        if self.before_focus.is_none() {
+            self.before_focus = Some(self.home(self.target.y));
+        }
+        self.look(i, Camera { upp, ..self.target });
+    }
+
+    /// Moves the view over a photo without leaving it.
+    fn look(&mut self, i: usize, c: Camera) {
+        let r = self.grid.rects[i];
+        let axis = |at: f64, start: f64, size: f64, screen: f64| {
+            let half = screen / 2.0 * c.upp;
+            if size <= half * 2.0 { start + size / 2.0 } else { at.clamp(start + half, start + size - half) }
+        };
+        let (x, y) = (axis(c.x, r.x, r.w, self.screen.0), axis(c.y, r.y, r.h, self.screen.1));
+        self.target = Camera { x, y, ..c };
+        self.dirty = true;
     }
 
     /// The photo nearest to the screen center.
@@ -344,35 +438,44 @@ impl Viewer {
         self.focused = Some((i, c));
     }
 
-    /// Arrows in the grid: the view moves by a row or a column and lines up with it.
-    fn scroll(&mut self, dx: i32, dy: i32) {
-        let (t, g) = (self.target, &self.grid);
-        let x = self.shifted(t.x, dx, g.w, self.screen.0, 1.0 + GAP);
-        let y = self.shifted(t.y, dy, g.h, self.screen.1, -g.wrap.1);
-        self.target = Camera { x, y, ..t };
+    /// Arrows in the grid: the frame moves to the next photo and the view follows it.
+    fn select(&mut self, dx: i32, dy: i32) {
+        let (n, cols) = (self.photos.len() as i64, self.grid.cols as i64);
+        let next = match self.selected {
+            // The first press only shows where the frame is.
+            None => self.nearest(),
+            Some(i) => {
+                let to = i as i64 + dx as i64 + dy as i64 * cols;
+                // The last row may be shorter than the one above it.
+                let to = if to >= n && i as i64 / cols < (n - 1) / cols { n - 1 } else { to };
+                Some(if (0..n).contains(&to) { to as usize } else { i })
+            }
+        };
+        let Some(i) = next else { return };
+        self.selected = Some(i);
+        let (r, t) = (self.grid.rects[i], self.target);
+        let pad = self.grid.w * 0.015;
+        let axis = |at: f64, start: f64, size: f64, screen: f64| {
+            let half = screen / 2.0 * t.upp;
+            at.max(start + size + pad - half).min(start - pad + half)
+        };
+        self.target.x = axis(t.x, r.x, r.w, self.screen.0);
+        self.target.y = axis(t.y, r.y, r.h, self.screen.1);
         self.dirty = true;
     }
 
-    /// One axis of scroll(): the new camera position after a step of one cell.
-    fn shifted(&self, at: f64, step: i32, size: f64, screen: f64, cell: f64) -> f64 {
-        let (lo, hi) = self.ends(size, screen, self.target.upp);
-        // Nothing to scroll when everything fits; the margin absorbs rounding.
-        if step == 0 || hi - lo < 1e-6 {
-            return at;
-        }
-        let n = (at - lo) / cell;
-        let to = |n: f64| (lo + n * cell).clamp(lo, hi);
-        // A cell that is almost lined up already does not count as a step.
-        if step > 0 { to((n + 0.3).floor() + 1.0).max(at) } else { to((n - 0.3).ceil() - 1.0).min(at) }
-    }
-
-    /// Arrow keys. Up close the neighboring photo fills the screen, in the grid the view scrolls.
+    /// Arrow keys: choose a photo in the grid, go to the neighbor of an open one, move over a close one.
     pub fn step(&mut self, dx: i32, dy: i32) {
-        let Some(i) = self.current() else { return };
-        let r = self.target.to_screen(&self.grid.rects[i], self.screen);
-        if r.w < self.screen.0 * 0.5 && r.h < self.screen.1 * 0.5 {
-            return self.scroll(dx, dy);
-        }
+        let i = match self.mode() {
+            Mode::Grid => return self.select(dx, dy),
+            Mode::Close(i) => {
+                let mut c = self.target;
+                c.x += dx as f64 * self.screen.0 * PAN * c.upp;
+                c.y += dy as f64 * self.screen.1 * PAN * c.upp;
+                return self.look(i, c);
+            }
+            Mode::Photo(i) => i,
+        };
         let by = dx as i64 + dy as i64 * self.grid.cols as i64;
         let next = i as i64 + by;
         if next < 0 || next >= self.photos.len() as i64 {
@@ -400,7 +503,7 @@ impl Viewer {
 
     /// Changes the number of columns, keeping the same photo in view.
     pub fn columns(&mut self, delta: i32) {
-        let near = self.nearest();
+        let near = self.selected.or_else(|| self.nearest());
         let cols = (self.grid.cols as i32 + delta).max(1) as usize;
         self.grid = Grid::new(&self.sizes(), cols);
         self.own_cols = true;
@@ -683,6 +786,20 @@ impl Viewer {
                 (r, alpha, paint)
             })
             .collect();
+        if let (Some(i), Mode::Grid) = (self.selected, self.mode()) {
+            let r = self.photo_rect(i);
+            // It stays inside the gap between the photos.
+            let t = (GAP / self.cam.upp * 0.5).clamp(2.0, 6.0).round();
+            let (w, h) = (r.w + 2.0 * t, r.h + 2.0 * t);
+            for (x, y, w, h) in [
+                (r.x - t, r.y - t, w, t),
+                (r.x - t, r.y + r.h, w, t),
+                (r.x - t, r.y - t, t, h),
+                (r.x + r.w, r.y - t, t, h),
+            ] {
+                items.push((Rect { x, y, w, h }, 1.0, Paint::Frame));
+            }
+        }
         if let Some((r, t)) = &self.overlay {
             items.push((*r, 1.0, Paint::Photo(t)));
         }
@@ -767,56 +884,99 @@ mod tests {
     }
 
     #[test]
-    fn arrows_scroll_the_grid_by_rows() {
-        let Some(mut v) = viewer("rows") else { return };
+    fn arrows_choose_a_photo_in_the_grid() {
+        let Some((mut v, d)) = viewer_of("select", 4000, 3000) else { return };
+        std::fs::remove_dir_all(d).unwrap();
+        let near = v.nearest();
         let whole = v.target;
-        v.step(0, 1);
-        assert_eq!(v.target, whole, "all rows are on screen, nothing to scroll");
-
+        v.step(1, 0);
+        assert_eq!((v.selected, v.target), (near, whole), "the first press only shows the frame");
         while v.cols() > 3 {
             v.columns(-1);
         }
-        (0..100).for_each(|_| v.step(0, -1));
-        let top = v.target;
-        let at = |v: &Viewer, i: usize| v.target.to_screen(&v.grid.rects[i], v.screen);
-        let first = at(&v, 0);
-        v.step(1, 0);
+        let visible = |v: &Viewer| {
+            let r = v.target.to_screen(&v.grid.rects[v.selected.unwrap()], v.screen);
+            r.x > 0.0 && r.y > 0.0 && r.x + r.w < v.screen.0 && r.y + r.h < v.screen.1
+        };
+        for _ in 0..30 {
+            v.step(-1, 0);
+            assert!(visible(&v));
+        }
+        assert_eq!(v.selected, Some(0));
+        v.step(0, -1);
+        assert_eq!(v.selected, Some(0), "nowhere to go up");
+        v.step(0, 1);
+        assert_eq!(v.selected, Some(3));
+        (0..5).for_each(|_| v.step(0, 1));
+        assert_eq!(v.selected, Some(18));
         v.step(-1, 0);
-        assert_eq!(v.target, top, "all columns are on screen");
+        assert_eq!(v.selected, Some(17), "rows continue each other");
         v.step(0, 1);
-        assert!((at(&v, 3).y - first.y).abs() < 1e-6, "the second row took the place of the first");
-        assert_eq!((v.target.x, v.target.upp), (top.x, top.upp));
+        assert_eq!(v.selected, Some(19), "the last row is shorter");
+        assert!(visible(&v));
 
-        // From a place between the rows the view lines up again.
-        v.drag(0.0, -first.h * 0.5);
-        v.step(0, 1);
-        assert!((at(&v, 9).y - first.y).abs() < 1e-6 || (at(&v, 6).y - first.y).abs() < 1e-6);
-
-        (0..100).for_each(|_| v.step(0, 1));
-        let last = at(&v, 19);
-        assert!(last.y + last.h <= v.screen.1 && last.y + last.h > v.screen.1 - first.h);
-        (0..100).for_each(|_| v.step(0, -1));
-        assert_eq!(v.target, top, "back at the very top");
+        v.open();
+        assert_eq!(v.mode(), Mode::Photo(19), "Enter opens the framed photo");
+        v.step(-1, 0);
+        v.back();
+        assert_eq!((v.mode(), v.selected), (Mode::Grid, Some(18)), "the frame is on the photo we came from");
+        assert!(v.target.to_screen(&v.grid.rects[18], v.screen).intersects(&Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }));
+        v.drag(0.0, 5.0);
+        assert_eq!(v.selected, None, "the mouse hides the frame");
     }
 
     #[test]
-    fn arrows_scroll_a_zoomed_grid_by_columns() {
-        let Some(mut v) = viewer("cols") else { return };
-        let cols = v.cols();
-        assert!(cols > 3);
-        // Not with the wheel: it does not let such tiny photos grow.
-        v.target.upp /= 1.5;
-        let start = v.target;
-        let at = |v: &Viewer, i: usize| v.target.to_screen(&v.grid.rects[i], v.screen);
-        (0..100).for_each(|_| v.step(-1, 0));
-        let first = at(&v, 0);
-        assert!(first.x >= 0.0 && first.x < first.w);
+    fn keys_zoom_a_photo_and_move_over_it() {
+        let Some((mut v, d)) = viewer_of("close", 4000, 3000) else { return };
+        std::fs::remove_dir_all(d).unwrap();
+        let grid = v.target;
+        v.zoom(true);
+        assert_eq!(v.target, grid, "there is no open photo to zoom");
+        v.open();
+        let i = v.current().unwrap();
+        let open = v.target;
+        v.zoom(false);
+        assert_eq!(v.target, open, "not further than the whole photo");
+
+        (0..5).for_each(|_| v.zoom(true));
+        assert_eq!(v.mode(), Mode::Close(i));
+        let at = |v: &Viewer| v.target.to_screen(&v.grid.rects[i], v.screen);
+        let before = at(&v);
         v.step(1, 0);
-        assert!((at(&v, 1).x - first.x).abs() < 1e-6, "the second column took the place of the first");
-        (0..100).for_each(|_| v.step(1, 0));
-        let last = at(&v, cols - 1);
-        assert!(last.x + last.w <= v.screen.0 && last.x + last.w > v.screen.0 - first.w);
-        assert_eq!((v.target.y, v.target.upp), (start.y, start.upp));
+        assert!((before.x - at(&v).x - 1920.0 * PAN).abs() < 1e-6, "the arrow moves over the photo");
+        for (dx, dy) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            (0..50).for_each(|_| v.step(dx, dy));
+            let r = at(&v);
+            assert!(r.x < 1e-6 && r.y < 1e-6 && r.x + r.w > 1919.9 && r.y + r.h > 1079.9, "left the photo");
+            assert_eq!(v.mode(), Mode::Close(i));
+        }
+        (0..5).for_each(|_| v.zoom(false));
+        assert_eq!(v.target, open, "back to the whole photo");
+        v.step(1, 0);
+        assert_eq!(v.mode(), Mode::Photo(i + 1), "arrows go to the neighbors again");
+
+        (0..99).for_each(|_| v.zoom(true));
+        let r = v.target.to_screen(&v.grid.rects[i + 1], v.screen);
+        assert!((r.w - 4000.0 * 8.0).abs() < 1e-3, "the zoom limit");
+        v.back();
+        assert_eq!(v.mode(), Mode::Photo(i + 1));
+        v.back();
+        assert_eq!((v.mode(), v.selected), (Mode::Grid, Some(i + 1)));
+    }
+
+    #[test]
+    fn one_column_is_still_a_grid_of_photos() {
+        let Some((mut v, d)) = viewer_of("column", 4000, 3000) else { return };
+        std::fs::remove_dir_all(d).unwrap();
+        while v.cols() > 1 {
+            v.columns(-1);
+        }
+        assert!(!v.opened(), "+ and - still change the columns");
+        let i = v.current().unwrap();
+        v.step(0, 1);
+        assert_eq!(v.mode(), Mode::Photo(i + 1), "arrows do not get stuck in a photo taller than the screen");
+        v.zoom(true);
+        assert_eq!(v.mode(), Mode::Close(i + 1));
     }
 
     #[test]
@@ -883,7 +1043,9 @@ mod tests {
         assert!(same_zoom(&v));
 
         // After the wheel there is no remembered view, but there is still a way out.
-        v.wheel(3.0);
+        v.wheel(12.0);
+        v.back();
+        assert!(v.is_focused());
         v.back();
         assert!(same_zoom(&v));
     }

@@ -220,10 +220,12 @@ pub fn run(photos: Vec<Photo>, cache: PathBuf, threads: usize, out: &Path) {
     b.settle("double click back");
     assert!(b.v.cam.distance_px(&before, b.v.screen) < 0.5, "the view was not restored");
     b.report("double click");
-    // Arrows: ignored in the grid, same as a double click when a photo is open.
+    // Arrows: in the grid they only move the frame while it is on the screen, same as a double click when a photo is open.
     let grid_view = b.v.target;
     b.v.step(1, 0);
-    assert!(b.v.target == grid_view, "an arrow key worked in the grid");
+    assert!(b.v.target == grid_view, "an arrow key moved the grid");
+    b.frame();
+    b.shot(&out.join("7-frame.png"));
     let r = b.v.photo_rect(i);
     b.v.cursor(r.x + r.w / 2.0, r.y + r.h / 2.0);
     b.v.double_click();

@@ -15,9 +15,10 @@ const HELP: &str = "riv - view a folder of photos as a grid
   riv <folders or files...>
 
 Wheel: zoom to the cursor, left button: move, double click: fit a photo to the screen,
-Enter: fit the photo in the center to the screen, right Shift: back to the grid,
-arrows: neighboring photo when one is open, in the grid move by a row or a column,
-+/-: number of columns, : (colon): open another folder, q or Esc: quit.
+arrows: choose a photo in the grid, Enter: open it, right Shift: one step back,
+arrows with an open photo: its neighbors, after zooming in: move over the photo,
+Del/End or +/-: zoom an open photo in and out, +/- in the grid: number of columns,
+: (colon): open another folder, q or Esc: quit.
 
 After the colon: type a path, up/down: choose a folder, Tab or right: look inside it,
 left: one level up, Enter: open, Ctrl+W: erase a part, Ctrl+U: erase all, Esc: close.
