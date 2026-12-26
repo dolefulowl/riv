@@ -271,26 +271,19 @@ impl Viewer {
         self.dirty = true;
     }
 
-    /// Shows a photo at 1:1, one photo pixel per screen pixel: the open one, or the one under the cursor.
+    /// Shows the middle of a photo at 1:1, one photo pixel per screen pixel:
+    /// the open photo, or the one nearest to the screen center. The cursor does not matter.
     pub fn actual_size(&mut self) {
-        let w = self.target.to_world(self.cursor, self.screen);
-        let open = self.focused.filter(|_| self.is_focused()).map(|(i, _)| i);
-        let Some(i) = open.or_else(|| self.grid.hit(w.0, w.1)).or_else(|| self.nearest()) else { return };
+        let Some(i) = self.current() else { return };
         let r = self.grid.rects[i];
         let upp = r.w / self.photos[i].size.0 as f64;
         if (self.target.upp / upp - 1.0).abs() < 1e-9 {
             return;
         }
         self.before_focus.get_or_insert(self.target);
-        self.before_actual = open;
-        // The point under the cursor stays there, but no space is wasted beyond the photo.
-        self.target.zoom_at(self.cursor, self.screen, upp);
-        let axis = |c: f64, start: f64, size: f64, screen: f64| {
-            let half = screen / 2.0 * upp;
-            if size <= half * 2.0 { start + size / 2.0 } else { c.clamp(start + half, start + size - half) }
-        };
-        self.target.x = axis(self.target.x, r.x, r.w, self.screen.0);
-        self.target.y = axis(self.target.y, r.y, r.h, self.screen.1);
+        self.before_actual = self.is_focused().then_some(i);
+        let (x, y) = r.center();
+        self.target = Camera { x, y, upp };
         self.dirty = true;
     }
 
@@ -884,15 +877,17 @@ mod tests {
         v.back();
         assert_eq!(v.target, grid, "nowhere to go back from the grid");
 
-        // From the grid: the photo under the cursor, and the same point of it.
+        // From the grid: the middle of the photo nearest to the center, wherever the cursor is.
         let at = |v: &Viewer, i: usize| v.target.to_screen(&v.grid.rects[i], v.screen);
-        let r = at(&v, 7);
-        let c = (r.x + r.w * 0.5, r.y + r.h * 0.5);
-        v.cursor(c.0, c.1);
+        let centered = |v: &Viewer, i: usize| {
+            let (r, s) = (at(v, i), v.screen);
+            assert!((r.w - 4000.0).abs() < 1e-6 && (r.h - 3000.0).abs() < 1e-6);
+            assert!((r.center().0 - s.0 / 2.0).abs() < 1e-6 && (r.center().1 - s.1 / 2.0).abs() < 1e-6);
+        };
+        let near = v.nearest().unwrap();
+        v.cursor(0.0, 0.0);
         v.actual_size();
-        let big = at(&v, 7);
-        assert!((big.w - 4000.0).abs() < 1e-6 && (big.h - 3000.0).abs() < 1e-6);
-        assert!((big.x + big.w * 0.5 - c.0).abs() < 1e-6 && (big.y + big.h * 0.5 - c.1).abs() < 1e-6);
+        centered(&v, near);
         let full = v.target;
         v.actual_size();
         assert_eq!(v.target, full, "a second press changes nothing");
@@ -900,13 +895,11 @@ mod tests {
         v.back();
         assert!((v.target.upp / grid.upp - 1.0).abs() < 1e-9);
 
-        // From an open photo: back to it, then to the grid. The corner does not show other photos.
+        // From an open photo: back to it, then to the grid.
         v.show(7);
         let open = v.target;
-        v.cursor(0.0, 0.0);
         v.actual_size();
-        let big = at(&v, 7);
-        assert!(big.x <= 1e-6 && big.y <= 1e-6 && (big.w - 4000.0).abs() < 1e-6);
+        centered(&v, 7);
         v.back();
         assert_eq!(v.target, open);
         v.back();
